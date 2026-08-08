@@ -77,6 +77,8 @@ export const GLOSSARY: GlossaryEntry[] = [
   // ---- 第 4 章 ----
   {id: 'pretraining', zh: '预训练', en: 'Pre-training', def: '用海量普通文本做「预测下一个词」训练，让模型学会语言和世界知识的阶段，占算力大头。', chapter: '4'},
   {id: 'scaling-laws', zh: '缩放定律', en: 'Scaling Laws', def: '模型能力随参数量、数据量、算力按可预测的规律提升的经验法则。', chapter: '4'},
+  {id: 'synthetic-data', zh: '合成数据', en: 'Synthetic Data', def: '用模型生成（改写、出题、蒸馏）而非人类原创的训练数据；能提升信息密度，但变不出新知识。', chapter: '4'},
+  {id: 'annealing', zh: '退火', en: 'Annealing', def: '训练末段大幅提高优质数据比例、同时把学习率降到接近零的收尾阶段——对最终表现的影响远超其算力占比。', chapter: '4'},
   {id: 'gpu', zh: '图形处理器', en: 'GPU', def: '擅长同时做海量乘加运算的芯片，是训练大模型的主力硬件。', chapter: '4'},
   {id: 'checkpoint', zh: '检查点', en: 'Checkpoint', def: '训练过程中定期保存的模型参数快照，训练崩了可以从这里继续。', chapter: '4'},
 
@@ -106,6 +108,12 @@ export const GLOSSARY: GlossaryEntry[] = [
   {id: 'rlvr', zh: '可验证奖励强化学习', en: 'RLVR', def: '用能自动判对错的任务（数学、代码）当奖励来源做强化学习，不需要人类打分。', chapter: '5'},
   {id: 'sycophancy', zh: '谄媚', en: 'Sycophancy', def: '模型顺着用户说、明知不对也附和的倾向——讨好式回答在人类标注中常拿高分。', chapter: '5'},
   {id: 'chain-of-thought', zh: '思维链', en: 'Chain-of-Thought (CoT)', def: '让模型先写出推理过程再给答案；推理模型的「多想一会儿」就是加长版思维链。', chapter: '5'},
+  {id: 'rlaif', zh: 'AI 反馈强化学习', en: 'RL from AI Feedback (RLAIF)', def: '让模型照着一组明文原则充当标注员、生成偏好数据，替代大部分人工比较标注。', chapter: '5'},
+  {id: 'constitutional-ai', zh: '宪法式 AI', en: 'Constitutional AI (CAI)', def: '先写下一组自然语言原则（「宪法」），让模型据此自我批改回答、并据此做偏好判断的训练方法。', chapter: '5'},
+  {id: 'peft', zh: '参数高效微调', en: 'Parameter-Efficient Fine-Tuning (PEFT)', def: '冻结绝大部分参数、只训练一小撮新增参数的微调方法家族，LoRA 是其中最流行的一种。', chapter: '5'},
+  {id: 'lora', zh: '低秩适配', en: 'Low-Rank Adaptation (LoRA)', def: '冻结原权重、另训一张低秩的「修正贴纸」；可训练参数降到 0.1% 量级，训完还能合并回原模型。', chapter: '5'},
+  {id: 'qlora', zh: 'QLoRA', en: 'QLoRA', def: '把冻结的底座量化到 4 位、便利贴仍用 16 位训练的 LoRA 变体，让单卡微调几十 B 的模型成为可能。', chapter: '5'},
+  {id: 'catastrophic-forgetting', zh: '灾难性遗忘', en: 'Catastrophic Forgetting', def: '在窄数据上微调过头，模型学会了新任务却丢掉了原有的通用能力。', chapter: '5'},
 
   // ---- 第 6 章 ----
   {id: 'inference', zh: '推理', en: 'Inference', def: '训练完成后实际使用模型生成结果的阶段（跟「逻辑推理」不是一个意思）。', chapter: '6'},
@@ -117,14 +125,19 @@ export const GLOSSARY: GlossaryEntry[] = [
   {id: 'latency', zh: '延迟', en: 'Latency', def: '从发出请求到看到回复的等待时间；聊天场景最在乎首字延迟。', chapter: '6'},
   {id: 'throughput', zh: '吞吐量', en: 'Throughput', def: '一套服务每秒能产出的总 token 数；面向大量用户时的核心指标，常与延迟互相牺牲。', chapter: '6'},
   {id: 'continuous-batching', zh: '连续批处理', en: 'Continuous Batching', def: '谁的请求生成完就立刻腾位置给新请求，不等整批一起结束——推理服务的关键提速技术。', chapter: '6'},
+  {id: 'speculative-decoding', zh: '投机解码', en: 'Speculative Decoding', def: '让小模型先猜几个 token 当草稿、大模型一趟并行验证的加速法；数学上保证输出分布不变，是无损加速。', chapter: '6'},
   {id: 'paged-attention', zh: '分页注意力', en: 'PagedAttention', def: 'vLLM 的核心技术：像操作系统管理内存一样按小块管理 KV 缓存，几乎消灭显存浪费。', chapter: '6'},
 
   // ---- 第 7 章 ----
   {id: 'benchmark', zh: '基准测试', en: 'Benchmark', def: '一套固定的考题加打分标准，用来横向比较不同模型的能力。', chapter: '7'},
   {id: 'data-contamination', zh: '数据污染', en: 'Data Contamination', def: '评测考题混进了训练数据——模型是「背过原题」而不是「会做」，分数就失真了。', chapter: '7'},
   {id: 'llm-as-judge', zh: '模型当裁判', en: 'LLM-as-Judge', def: '用一个强模型给其他模型的回答打分，便宜快速，但自带长度、自信、文风等偏差。', chapter: '7'},
+  {id: 'error-analysis', zh: '错误分析', en: 'Error Analysis', def: '逐条读真实输出、把失败归类、数出哪一类最多——建评测体系的第一步，也是最不可替代的一步。', chapter: '7'},
+  {id: 'criteria-drift', zh: '标准漂移', en: 'Criteria Drift', def: '你需要标准才能给输出打分，但恰恰是打分的过程才让你想清楚标准——所以评测标准必然要迭代几轮。', chapter: '7'},
+  {id: 'confidence-interval', zh: '置信区间', en: 'Confidence Interval', def: '评测分数的误差棒：分数是抽样估计，这段区间表示真实水平大概落在哪个范围。', chapter: '7'},
 
   // ---- 第 8 章 ----
+  {id: 'flash-attention', zh: 'FlashAttention', en: 'FlashAttention', def: '把注意力分块搬进 GPU 快缓存里算完、不让巨大的中间矩阵落到显存的实现方法；数学完全不变，只是更快更省显存。', chapter: '8'},
   {id: 'moe', zh: '专家混合', en: 'Mixture of Experts (MoE)', def: '把前馈网络换成一群「专家」，每个 token 只激活其中几个——参数可以巨大，计算量却不涨。', chapter: '8'},
   {id: 'multimodal', zh: '多模态', en: 'Multimodal', def: '让同一个模型看图、听声、读文字——把不同形式的信息都变成 token 序列处理。', chapter: '8'},
   {id: 'reasoning-model', zh: '推理模型', en: 'Reasoning Model', def: 'o1 / R1 一类先「多想一会儿」（生成长思维链）再作答的模型，用强化学习训练出来。', chapter: '8'},

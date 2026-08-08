@@ -22,9 +22,13 @@ import DataPipeline from '@site/src/components/interactive/DataPipeline';
 import ScalingCalculator from '@site/src/components/interactive/ScalingCalculator';
 import ParallelismViz from '@site/src/components/interactive/ParallelismViz';
 import RlhfLab from '@site/src/components/interactive/RlhfLab';
+import LoraLab from '@site/src/components/interactive/LoraLab';
+import FinetuneDecider from '@site/src/components/interactive/FinetuneDecider';
 import KvCacheDemo from '@site/src/components/interactive/KvCacheDemo';
 import QuantizationDemo from '@site/src/components/interactive/QuantizationDemo';
 import JudgeGame from '@site/src/components/interactive/JudgeGame';
+import ErrorAnalysisLab from '@site/src/components/interactive/ErrorAnalysisLab';
+import EvalStats from '@site/src/components/interactive/EvalStats';
 import MoeDemo from '@site/src/components/interactive/MoeDemo';
 import Panorama from '@site/src/components/interactive/Panorama';
 import TracePlayer from '@site/src/components/interactive/TracePlayer';
@@ -76,9 +80,13 @@ export default {
   ScalingCalculator,
   ParallelismViz,
   RlhfLab,
+  LoraLab,
+  FinetuneDecider,
   KvCacheDemo,
   QuantizationDemo,
   JudgeGame,
+  ErrorAnalysisLab,
+  EvalStats,
   MoeDemo,
   Panorama,
   TracePlayer,
