@@ -72,6 +72,7 @@ export const GLOSSARY: GlossaryEntry[] = [
   {id: 'temperature', zh: '温度', en: 'Temperature', def: '控制生成随机性的旋钮：调低更保守稳定，调高更天马行空。', chapter: '3'},
   {id: 'top-k', zh: 'Top-k 采样', en: 'Top-k Sampling', def: '只在概率最高的 k 个候选词里抽签，把长尾里的怪词直接排除。', chapter: '3'},
   {id: 'top-p', zh: 'Top-p（核）采样', en: 'Top-p / Nucleus Sampling', def: '按概率从高到低累加，刚够 p（如 90%）就截断，在这批「核心候选」里抽签。', chapter: '3'},
+  {id: 'constrained-decoding', zh: '约束解码', en: 'Constrained Decoding', def: '采样前把「会导致格式非法」的候选 token 直接屏蔽，让输出必然符合 JSON、正则或语法——保证格式，不保证内容。', chapter: '3'},
   {id: 'autoregressive', zh: '自回归', en: 'Autoregressive', def: '一次只生成一个词，把它拼回输入再生成下一个——大模型说话的基本循环。', chapter: '3'},
 
   // ---- 第 4 章 ----
@@ -125,6 +126,7 @@ export const GLOSSARY: GlossaryEntry[] = [
   {id: 'latency', zh: '延迟', en: 'Latency', def: '从发出请求到看到回复的等待时间；聊天场景最在乎首字延迟。', chapter: '6'},
   {id: 'throughput', zh: '吞吐量', en: 'Throughput', def: '一套服务每秒能产出的总 token 数；面向大量用户时的核心指标，常与延迟互相牺牲。', chapter: '6'},
   {id: 'continuous-batching', zh: '连续批处理', en: 'Continuous Batching', def: '谁的请求生成完就立刻腾位置给新请求，不等整批一起结束——推理服务的关键提速技术。', chapter: '6'},
+  {id: 'prompt-caching', zh: '前缀缓存', en: 'Prompt Caching / Prefix Caching', def: '把请求开头那段相同前缀的 KV 缓存存下来跨请求复用；要求从第 1 个 token 起逐字相同。', chapter: '6'},
   {id: 'speculative-decoding', zh: '投机解码', en: 'Speculative Decoding', def: '让小模型先猜几个 token 当草稿、大模型一趟并行验证的加速法；数学上保证输出分布不变，是无损加速。', chapter: '6'},
   {id: 'paged-attention', zh: '分页注意力', en: 'PagedAttention', def: 'vLLM 的核心技术：像操作系统管理内存一样按小块管理 KV 缓存，几乎消灭显存浪费。', chapter: '6'},
 
@@ -162,6 +164,8 @@ export const GLOSSARY: GlossaryEntry[] = [
   {id: 'bm25', zh: 'BM25', en: 'BM25', def: '经典的关键词检索算法：按「查询词在文档里出现得多不多、稀不稀有」打分，精确匹配的老将。', chapter: 'K3'},
   {id: 'keyword-search', zh: '关键词检索', en: 'Keyword / Lexical Search', def: '按字面匹配找文档：查询词一个不差地出现在文档里才算命中，擅长型号、专名等精确匹配。', chapter: 'K3'},
   {id: 'hybrid-search', zh: '混合检索', en: 'Hybrid Search', def: '关键词检索和语义检索一起上，各补对方的盲区，再把两路结果融合——生产 RAG 的标配。', chapter: 'K3'},
+  {id: 'query-rewriting', zh: '查询改写', en: 'Query Rewriting', def: '检索之前先把用户的原话改成更适合检索的形式：补关键词、消解代词、拆分复合问题。', chapter: 'K3'},
+  {id: 'hyde', zh: 'HyDE（假设性文档嵌入）', en: 'Hypothetical Document Embeddings', def: '先让模型编一个「假答案」，用假答案的向量去检索——用答案找答案，跨过「问句和答句写法不像」的鸿沟。', chapter: 'K3'},
   {id: 'rrf', zh: '倒数排名融合', en: 'Reciprocal Rank Fusion (RRF)', def: '把两路检索结果合并的简单妙招：只看每条在各路里排第几名，名次越靠前加分越多，绕开了分数不可比的难题。', chapter: 'K3'},
 
   // ---- 中篇 K4 ----
@@ -185,6 +189,12 @@ export const GLOSSARY: GlossaryEntry[] = [
   {id: 'multi-hop', zh: '多跳推理', en: 'Multi-hop Reasoning', def: '答案要串起好几段资料才能推出来（A→B、B→C，所以 A→C）——普通 RAG 的软肋。', chapter: 'K7'},
   {id: 'agentic-rag', zh: '智能体式 RAG', en: 'Agentic RAG', def: '让模型自己决定查什么、查几轮、够不够——把检索从「固定前置一步」升级成模型自主使用的工具。', chapter: 'K7'},
   {id: 'multimodal-rag', zh: '多模态 RAG', en: 'Multimodal RAG', def: '让图表、扫描件、图片也能被检索——把非文字内容也变成可查的知识。', chapter: 'K7'},
+
+  // ---- K8 章 ----
+  {id: 'pre-filter', zh: '检索前过滤', en: 'Pre-filter', def: '把权限等条件作为候选集的边界带进检索，让向量库在找最近邻时就只看允许的范围。', chapter: 'K8'},
+  {id: 'post-filter', zh: '检索后过滤', en: 'Post-filter', def: '先照常检索再丢掉无权限结果；会让有权限的答案被无权限文档挤出 top-k，是常见的错误做法。', chapter: 'K8'},
+  {id: 'reindex', zh: '重建索引', en: 'Reindex', def: '把整个知识库重新切块并重新嵌入；换嵌入模型或改切块策略时无法避免，通常靠双写切换做到不停服。', chapter: 'K8'},
+  {id: 'data-poisoning', zh: '知识库投毒', en: 'Data Poisoning', def: '往知识库里放入含恶意指令、抢排名的垃圾词或错误事实的文档，借检索通道影响模型的每一次回答。', chapter: 'K8'},
 
   // ---- 下篇 A0 ----
   {id: 'agent-loop', zh: '行动循环', en: 'Agent Loop', def: '智能体的心跳：思考 → 行动（调工具）→ 观察结果 → 再思考，循环直到任务完成。', chapter: 'A0'},
