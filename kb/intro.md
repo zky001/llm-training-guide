@@ -51,6 +51,7 @@ RAG 是从「一个只会聊天的模型」通向「一个能用上你私有知�
 | [K5 · 生成与引用](./05-generation/index.md) | 让答案有据可查 | ✅ |
 | [K6 · 评测](./06-evaluation/index.md) | RAG 三元组与三大失败模式 | ✅ |
 | [K7 · 进阶与前沿](./07-frontier/index.md) | GraphRAG、Agentic RAG、RAG vs 长上下文 | ✅ |
+| [K8 · 上生产](./08-production/index.md) | 权限、更新与重建、文档投毒——交给真实用户之后的三道坎 | ✅ |
 | [附录 · 实战路线](./appendix/index.md) | 100 行搭一个 RAG；向量库地图；避坑清单 | ✅ |
 
 准备好了吗？从 [K0 · 为什么需要外挂大脑](./00-why-rag/index.md) 出发 📚

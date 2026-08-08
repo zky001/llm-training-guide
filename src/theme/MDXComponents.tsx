@@ -50,6 +50,9 @@ import RagPipeline from '@site/src/components/interactive/RagPipeline';
 import FailureDiagnoser from '@site/src/components/interactive/FailureDiagnoser';
 import GraphRagDemo from '@site/src/components/interactive/GraphRagDemo';
 import RagVsLongContext from '@site/src/components/interactive/RagVsLongContext';
+import QueryRewriteLab from '@site/src/components/interactive/QueryRewriteLab';
+import AclLab from '@site/src/components/interactive/AclLab';
+import ReindexCost from '@site/src/components/interactive/ReindexCost';
 
 /**
  * 注册为 MDX 全局组件：所有 .mdx 文档无需 import 即可直接使用
@@ -108,4 +111,7 @@ export default {
   FailureDiagnoser,
   GraphRagDemo,
   RagVsLongContext,
+  QueryRewriteLab,
+  AclLab,
+  ReindexCost,
 };
