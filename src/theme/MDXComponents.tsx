@@ -19,9 +19,11 @@ import AttentionPlayground from '@site/src/components/interactive/AttentionPlayg
 import TransformerFlow from '@site/src/components/interactive/TransformerFlow';
 import SamplingPlayground from '@site/src/components/interactive/SamplingPlayground';
 import DataPipeline from '@site/src/components/interactive/DataPipeline';
+import PackingDemo from '@site/src/components/interactive/PackingDemo';
 import ScalingCalculator from '@site/src/components/interactive/ScalingCalculator';
 import ParallelismViz from '@site/src/components/interactive/ParallelismViz';
 import RlhfLab from '@site/src/components/interactive/RlhfLab';
+import RejectionSamplingLab from '@site/src/components/interactive/RejectionSamplingLab';
 import LoraLab from '@site/src/components/interactive/LoraLab';
 import FinetuneDecider from '@site/src/components/interactive/FinetuneDecider';
 import KvCacheDemo from '@site/src/components/interactive/KvCacheDemo';
@@ -80,9 +82,11 @@ export default {
   TransformerFlow,
   SamplingPlayground,
   DataPipeline,
+  PackingDemo,
   ScalingCalculator,
   ParallelismViz,
   RlhfLab,
+  RejectionSamplingLab,
   LoraLab,
   FinetuneDecider,
   KvCacheDemo,

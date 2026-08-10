@@ -78,6 +78,9 @@ export const GLOSSARY: GlossaryEntry[] = [
   // ---- 第 4 章 ----
   {id: 'pretraining', zh: '预训练', en: 'Pre-training', def: '用海量普通文本做「预测下一个词」训练，让模型学会语言和世界知识的阶段，占算力大头。', chapter: '4'},
   {id: 'scaling-laws', zh: '缩放定律', en: 'Scaling Laws', def: '模型能力随参数量、数据量、算力按可预测的规律提升的经验法则。', chapter: '4'},
+  {id: 'data-mixture', zh: '数据配比', en: 'Data Mixture', def: '各数据源在训练语料里各占多少权重；它决定模型的强项分布，而且会随训练阶段变化。', chapter: '4'},
+  {id: 'packing', zh: '序列打包', en: 'Sequence Packing', def: '把长短不一的文档首尾相接塞满定长训练序列，避免补白浪费算力；配文档级注意力隔断防止串味。', chapter: '4'},
+  {id: 'knowledge-cutoff', zh: '知识截止日期', en: 'Knowledge Cutoff', def: '预训练语料快照的时间，模型对世界的了解大致停在这里——但它是个模糊的下界，不是保证。', chapter: '4'},
   {id: 'synthetic-data', zh: '合成数据', en: 'Synthetic Data', def: '用模型生成（改写、出题、蒸馏）而非人类原创的训练数据；能提升信息密度，但变不出新知识。', chapter: '4'},
   {id: 'annealing', zh: '退火', en: 'Annealing', def: '训练末段大幅提高优质数据比例、同时把学习率降到接近零的收尾阶段——对最终表现的影响远超其算力占比。', chapter: '4'},
   {id: 'gpu', zh: '图形处理器', en: 'GPU', def: '擅长同时做海量乘加运算的芯片，是训练大模型的主力硬件。', chapter: '4'},
@@ -109,6 +112,8 @@ export const GLOSSARY: GlossaryEntry[] = [
   {id: 'rlvr', zh: '可验证奖励强化学习', en: 'RLVR', def: '用能自动判对错的任务（数学、代码）当奖励来源做强化学习，不需要人类打分。', chapter: '5'},
   {id: 'sycophancy', zh: '谄媚', en: 'Sycophancy', def: '模型顺着用户说、明知不对也附和的倾向——讨好式回答在人类标注中常拿高分。', chapter: '5'},
   {id: 'chain-of-thought', zh: '思维链', en: 'Chain-of-Thought (CoT)', def: '让模型先写出推理过程再给答案；推理模型的「多想一会儿」就是加长版思维链。', chapter: '5'},
+  {id: 'rejection-sampling', zh: '拒绝采样', en: 'Rejection Sampling / Best-of-N', def: '让模型对同一问题采样 N 份答案，用奖励模型或验证器挑出最好的当训练数据回炉——把「模型最好的一次」变成它的平均水平。', chapter: '5'},
+  {id: 'data-flywheel', zh: '数据飞轮', en: 'Data Flywheel', def: '生产日志 → 错误分析 → 人工修正 → 回炉训练 + 进评测集的闭环；回流数据是定向的，单条价值远高于凭空造的。', chapter: '5'},
   {id: 'rlaif', zh: 'AI 反馈强化学习', en: 'RL from AI Feedback (RLAIF)', def: '让模型照着一组明文原则充当标注员、生成偏好数据，替代大部分人工比较标注。', chapter: '5'},
   {id: 'constitutional-ai', zh: '宪法式 AI', en: 'Constitutional AI (CAI)', def: '先写下一组自然语言原则（「宪法」），让模型据此自我批改回答、并据此做偏好判断的训练方法。', chapter: '5'},
   {id: 'peft', zh: '参数高效微调', en: 'Parameter-Efficient Fine-Tuning (PEFT)', def: '冻结绝大部分参数、只训练一小撮新增参数的微调方法家族，LoRA 是其中最流行的一种。', chapter: '5'},
