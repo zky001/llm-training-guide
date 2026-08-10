@@ -95,7 +95,7 @@ const config: Config = {
     announcementBar: {
       id: 'wip',
       content:
-        '🎉 三部曲全部完稿（27 章 · 50 个交互实验）· 🔴 新增「真实模式」：中篇语义搜索与 RAG 全流程可填自己的模型服务真跑。欢迎 <a target="_blank" rel="noopener noreferrer" href="https://github.com/zky001/llm-training-guide">Star ⭐ 与参与共建</a>！',
+        '🎉 三部曲全部完稿（27 章 · 52 个交互实验）· 🔴 新增「真实模式」：中篇语义搜索与 RAG 全流程可填自己的模型服务真跑。欢迎 <a target="_blank" rel="noopener noreferrer" href="https://github.com/zky001/llm-training-guide">Star ⭐ 与参与共建</a>！',
       isCloseable: true,
     },
     navbar: {

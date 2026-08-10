@@ -44,7 +44,7 @@ RAG 和长上下文的权衡，随着窗口变大、token 变便宜，**一直�
 
 <DeepDive title="长上下文与 RAG 的定量权衡">
 
-**成本的量级直觉**（回扣上篇 [4.3 的 6·N 账](/docs/pretraining/scaling-laws)的思路）：
+**成本的量级直觉**（回扣上篇 [4.4 的 6·N 账](/docs/pretraining/scaling-laws)的思路）：
 
 - **长上下文全塞**：每次查询成本 ∝ 知识库大小。库有 N token，每查一次就要处理 N token，查一千次就是 1000·N。库越大越离谱。
 - **RAG**：每次查询成本 ∝ 固定的检索块大小（比如几千 token），几乎与库大小无关。
