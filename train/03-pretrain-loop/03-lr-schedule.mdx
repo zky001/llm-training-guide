@@ -1,0 +1,344 @@
+---
+sidebar_position: 3
+title: T3.3 学习率、预热与批大小
+description: 峰值学习率填多少、warmup 多长、批大小怎么和它联动——训练脚本里最要命的三个数字。
+---
+
+# T3.3 学习率、预热与批大小
+
+如果只能调一个超参，那一定是<Term id="learning-rate">学习率</Term>。它调小十倍，训练慢十倍；调大三倍，训练直接发散。
+
+而且它不是孤立的：**学习率、批大小、warmup 长度、总步数**这四个数互相牵制，改一个就得重新想另外三个。这一节把它们的关系讲清楚，并给出可以直接抄的数值。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 先定全局批大小<br/>由显存和卡数决定"] --> B["2. 查峰值学习率<br/>经验表 + 规模缩放"]
+    B --> C["3. 定 warmup 长度<br/>总步数的 0.5%~2%"]
+    C --> D["4. 选衰减曲线<br/>cosine 或 WSD"]
+    D --> E["5. 定 min_lr<br/>峰值的 1/10"]
+    E --> F["6. 跑 LR range test<br/>200 步验证"]
+    F --> G{"loss 平滑下降？"}
+    G -->|发散| H["峰值降一半"]
+    G -->|太慢| I["峰值提一倍"]
+    H --> F
+    I --> F
+    G -->|正常| J["正式开训"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 由显存决定微批、由卡数和累积算出全局批 | `global_batch_tokens` |
+| 2 | 按模型规模查经验值 | `peak_lr` |
+| 3 | 定预热步数 | `warmup_steps` |
+| 4 | 选学习率曲线形状 | 调度函数 |
+| 5 | 定最低学习率 | `min_lr` |
+| 6 | 用短跑验证不发散 | 确认过的配置 |
+
+## 🧭 方法论
+
+### 峰值学习率：先查表，再微调
+
+2026 年的经验区间（AdamW、bf16、预训练）：
+
+| 模型规模 | 峰值学习率 | 全局批 token |
+| --- | --- | --- |
+| 0.05B（nano） | 1e-3 ~ 2e-3 | 32k ~ 128k |
+| 0.5B（base） | **3e-4** | 0.5M ~ 1M |
+| 1~3B | 2e-4 ~ 3e-4 | 1M ~ 2M |
+| 7B | 1.5e-4 ~ 3e-4 | 2M ~ 4M |
+| 70B | 1e-4 ~ 1.5e-4 | 8M ~ 16M |
+
+两条规律：
+
+1. **模型越大，学习率越小。** 粗略地说，参数量翻 10 倍，学习率降到约 1/2。
+2. **批越大，能用的学习率越大。** 大批的梯度估计更准，可以迈更大的步。
+
+### 学习率和批大小怎么联动
+
+两种缩放规则：
+
+| 规则 | 公式 | 什么时候用 |
+| --- | --- | --- |
+| **线性缩放** | 批 ×2 → lr ×2 | 小批区间（远小于临界批） |
+| **平方根缩放** | 批 ×2 → lr ×√2 | 大批区间（接近<Term id="critical-batch-size">临界批大小</Term>） |
+
+大模型预训练通常已经在大批区间，所以**用平方根缩放**。实用做法：从表里查到基准配置，然后
+
+```
+new_lr = base_lr × sqrt(new_batch / base_batch)
+```
+
+### <Term id="critical-batch-size">临界批大小</Term>：批不是越大越好
+
+批大小增加时，收敛速度（按步数算）会提升，但存在一个拐点——超过它，再加批只是浪费算力：
+
+- **远低于临界批**：批 ×2，达到同样 loss 所需步数减半，总算力不变。**免费加速。**
+- **接近临界批**：批 ×2，步数只减少 30%，总算力增加。**开始亏了。**
+- **远超临界批**：步数几乎不减，算力线性增加。**纯浪费。**
+
+临界批随训练进行而增大（模型越好，梯度噪声相对越小），也随模型规模增大。经验做法是**选表里推荐的批大小**，不要自己往上加——除非你的卡多到用不完（那时加批是为了减少墙钟时间，而不是省算力）。
+
+### <Term id="warmup">warmup</Term>：为什么开头必须慢
+
+训练最开始，模型参数是随机的，梯度方向也几乎是随机的。这时用峰值学习率迈大步，会把参数推到很奇怪的区域，之后很难恢复——表现为 loss 早期飙升或直接 NaN。
+
+warmup 就是让学习率从接近 0 线性爬到峰值，给模型一个「热身」。
+
+**长度怎么定**：
+
+| 方式 | 取值 | 适用 |
+| --- | --- | --- |
+| 按比例 | 总步数的 **0.5% ~ 2%** | 通用 |
+| 按 token | 前 **1~5 亿 token** | 大规模训练更常用（与总长度无关） |
+| 按步数 | 500 ~ 2000 步 | 中小规模 |
+
+本课 base 档：总 28,600 步，warmup 2000 步（7%，偏保守）。**warmup 偏长几乎没有坏处，偏短则风险很大。**
+
+### 衰减曲线：cosine 还是 WSD
+
+| 曲线 | 形状 | 优点 | 缺点 |
+| --- | --- | --- | --- |
+| **<Term id="cosine-schedule">cosine</Term>** | 平滑余弦降到 `min_lr` | 久经考验、稳 | **总步数必须提前定死**，中途想延长训练就废了 |
+| **WSD**（warmup-stable-decay） | 爬升 → 长期恒定 → 末段快速降 | 中途可以随时「拉闸退火」，还能从恒定段分叉出多个实验 | 相对较新（2024 年起流行） |
+
+判断规则：
+
+- **总 token 数已经定死** → cosine，简单可靠。
+- **可能中途加训练量、或想在同一条主干上做多组消融** → WSD。
+
+本课用 cosine（配置简单，适合教学）。
+
+## 💻 核心代码
+
+学习率调度函数。**这个函数每步调用一次，是主循环里最短也最重要的一段**：
+
+```python
+# src/schedule.py —— 学习率调度
+import math
+
+def get_lr(step: int, cfg: dict) -> float:
+    """warmup 线性爬升 → cosine 衰减到 min_lr。step 从 1 开始计数。"""
+    warmup = cfg["warmup_steps"]
+    total  = cfg["max_steps"]
+    peak   = cfg["peak_lr"]
+    floor  = cfg["min_lr"]
+
+    if step <= warmup:                       # ① 线性预热
+        return peak * step / warmup
+    if step > total:                         # ② 训练结束后保持地板值
+        return floor
+    # ③ 余弦衰减：从 peak 平滑降到 floor
+    progress = (step - warmup) / (total - warmup)
+    coeff = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return floor + coeff * (peak - floor)
+
+
+def get_lr_wsd(step: int, cfg: dict) -> float:
+    """WSD：爬升 → 恒定 → 末段衰减。decay_frac 通常取 0.1（最后 10% 步数用来退火）"""
+    warmup, total, peak, floor = (cfg["warmup_steps"], cfg["max_steps"],
+                                  cfg["peak_lr"], cfg["min_lr"])
+    decay_start = int(total * (1 - cfg.get("decay_frac", 0.1)))
+
+    if step <= warmup:
+        return peak * step / warmup
+    if step <= decay_start:                  # 恒定段：随时可以在这里存 checkpoint 分叉
+        return peak
+    # 末段：线性（或 1-sqrt）快速降到地板
+    progress = (step - decay_start) / (total - decay_start)
+    return peak - (peak - floor) * progress
+```
+
+LR range test——**开训前用 200 步找出安全上界**：
+
+```python
+# scripts/lr_range_test.py —— 指数扫学习率，找发散点
+import math, torch, matplotlib.pyplot as plt
+
+def lr_range_test(model, loader, cfg, lr_min=1e-5, lr_max=1e-1, steps=200):
+    """让 lr 指数增长，记录 loss。loss 开始上翘的地方就是上界，
+       实际训练取上界的 1/3 ~ 1/10 作为峰值学习率。"""
+    opt = torch.optim.AdamW(model.parameters(), lr=lr_min, betas=(0.9, 0.95))
+    mult = (lr_max / lr_min) ** (1 / steps)
+    lrs, losses, lr = [], [], lr_min
+
+    for _ in range(steps):
+        for g in opt.param_groups:
+            g["lr"] = lr
+        x, y = loader.get_batch(cfg["micro_batch_size"], "cuda")
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            _, loss = model(x, targets=y)
+        opt.zero_grad(set_to_none=True); loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+
+        lrs.append(lr); losses.append(loss.item())
+        if loss.item() > 4 * losses[0] or math.isnan(loss.item()):
+            print(f"在 lr={lr:.2e} 处发散")
+            break
+        lr *= mult
+
+    plt.semilogx(lrs, losses); plt.xlabel("learning rate"); plt.ylabel("loss")
+    plt.savefig("lr_range_test.png")
+    best = lrs[losses.index(min(losses))]
+    print(f"loss 最低点 lr≈{best:.2e} → 建议峰值取 {best/3:.2e} ~ {best/10:.2e}")
+    return lrs, losses
+```
+
+批大小与学习率的联动计算：
+
+```python
+# scripts/batch_lr.py —— 由硬件反推批大小，再反推学习率
+BASE = {"batch_tokens": 1_048_576, "lr": 3.0e-4}    # 0.5B 模型的基准配置
+
+def plan(micro_bs, block_size, n_gpu, target_batch_tokens):
+    """先算需要多少梯度累积，再按平方根规则调整学习率"""
+    per_step = micro_bs * block_size * n_gpu
+    accum = max(1, round(target_batch_tokens / per_step))
+    actual = per_step * accum
+    lr = BASE["lr"] * (actual / BASE["batch_tokens"]) ** 0.5   # 平方根缩放
+    print(f"micro_bs={micro_bs} × accum={accum} × {n_gpu} 卡 × {block_size} "
+          f"= {actual:,} tok/step")
+    print(f"建议峰值 lr = {lr:.2e}（基准 {BASE['lr']:.1e} @ {BASE['batch_tokens']:,}）")
+    return accum, lr
+
+# 例：单卡 nano 档
+# plan(micro_bs=16, block_size=512, n_gpu=1, target_batch_tokens=32768)
+# → accum=4, 全局批 32,768 tok, 建议 lr ≈ 5.3e-5 × sqrt 关系……
+#   但小模型另有经验值（1e-3 量级），此时以规模经验表为准，缩放规则只用于同规模内的批调整
+```
+
+<GradientPlayground />
+
+用这个实验建立对学习率的手感：把学习率调到很小，看小球慢慢挪；调到临界值，看它在谷底来回震荡；再调大一点，看它直接飞出去。**训练里的 loss 发散和这个小球飞走是同一件事**，只是发生在几亿维空间里。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `peak_lr` | 峰值学习率 | 见规模表；0.5B 用 3e-4 | 调大 → 学得快但可能发散；调小 → 稳但慢且可能欠拟合 | 换模型规模或批大小时 |
+| `min_lr` | 最低学习率 | `peak_lr / 10` | 设成 0 会让末期几乎不更新；设太高则收敛不彻底 | 一般不动 |
+| `warmup_steps` | 预热步数 | 总步数的 0.5%~2%，或前 1~5 亿 token | 太短 → 早期 loss spike 甚至 NaN；太长 → 浪费一点算力 | **宁长勿短** |
+| `global_batch_tokens` | 每步 token 数 | 0.5M~1M（0.5B 模型） | 超过临界批就是浪费算力 | 由卡数和显存决定 |
+| `decay_frac`（WSD） | 末段退火占比 | 0.1 | 太短 → 退火不充分；太长 → 恒定段收益减少 | 用 WSD 时 |
+| 调度类型 | cosine / WSD / 线性 | cosine（步数已定）| WSD 允许中途分叉 | 训练量可能变化时用 WSD |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale（7B 参考） |
+| --- | --- | --- | --- |
+| 全局批 token | 32,768 | 1,048,576 | 4,194,304 |
+| `peak_lr` | 1.5e-3 | **3.0e-4** | 2.0e-4 |
+| `min_lr` | 1.5e-4 | 3.0e-5 | 2.0e-5 |
+| `warmup_steps` | 300（1%） | 2000（7%） | 2000（0.6%，约 8B token） |
+| `max_steps` | 30,000 | 28,600 | 360,000 |
+| 调度 | cosine | cosine | WSD（便于中途加训练量） |
+| 退火期数据配比 | 不变 | 末 10% 提高优质数据占比 | 末 10%~20% 大幅提高 |
+
+:::caution 关于末期<Term id="annealing">退火</Term>
+上篇 [4.2 节](/docs/pretraining/data-mix)讲过：训练末段除了把学习率降下来，还应该**同时提高优质数据的比例**（教科书、精编代码、高质量问答）。这两件事配合起来的效果远超各自单独做。
+
+实现上就是在主循环里检测 `step > 0.9 * max_steps` 时，切换 `MixtureLoader` 的采样权重。本课 base 档的退火配比：把 `zh_book` 和 `math` 各提高一倍，`zh_web` 相应下调。
+:::
+
+:::caution 常见坑
+- **现象**：训练前几百步 loss 飙升然后 NaN。**原因**：warmup 太短或峰值学习率太高。**怎么办**：先把 warmup 加倍，还不行就把峰值降一半。**这是最常见的开训失败**。
+- **现象**：loss 下降但很快就平了，最终效果不如预期。**原因**：学习率偏小（欠拟合）。**怎么办**：看 `grad_norm`——如果它很小且稳定，说明还有余量，可以把峰值提高 50%~100% 重跑。
+- **现象**：想延长训练，但用了 cosine，学习率已经降到底了。**原因**：cosine 的形状由 `max_steps` 决定，改 `max_steps` 会让曲线不连续。**怎么办**：只能接受一个次优解（用一个新的短 cosine 从当前 lr 重新衰减），或者一开始就用 WSD。**这是选调度类型时最该考虑的实际因素。**
+- **现象**：换了批大小之后训练变差。**原因**：忘了同步调学习率。**怎么办**：批变大要按平方根规则提高学习率；批变小要降低。**批和学习率必须成对改动。**
+- **现象**：`min_lr` 设成 0，末期 loss 曲线变得很平但下游效果没提升。**原因**：学习率降到 0 意味着最后几千步几乎没有更新。**怎么办**：`min_lr = peak_lr / 10` 是可靠的默认值。
+- **现象**：LR range test 找出的最优 lr 直接拿去训练，结果发散了。**原因**：range test 找的是「短期 loss 下降最快」的点，长期训练需要更保守。**怎么办**：**取 range test 最低点的 1/3 ~ 1/10**。
+:::
+
+<DeepDive title="学习率与批大小的缩放规则，以及临界批大小的来历">
+
+**线性缩放规则的来源。** 假设梯度噪声主导，批大小 $B$ 时的梯度估计方差正比于 $1/B$。SGD 一步的参数变化量是 $\eta \hat{g}$，其噪声方差是 $\eta^2 \sigma^2 / B$。要让「每处理一个样本带来的噪声」保持不变，就需要 $\eta \propto B$——这就是线性缩放。
+
+**为什么大批时改用平方根。** 线性缩放假设噪声是唯一约束。但当批已经很大时，梯度估计已经很准，**限制因素变成了损失曲面的曲率**（步子太大会跨过谷底）。此时 $\eta$ 的上界由曲率决定，不再随 $B$ 线性增长。经验上平方根缩放 $\eta \propto \sqrt{B}$ 在大批区间更准确。
+
+Adam 类优化器的情况更复杂一些：因为它对梯度做了逐参数归一化，对批大小的敏感度低于 SGD，所以平方根规则在实践中的适用区间更宽。
+
+**临界批大小的定义。** McCandlish 等人（2018）给出了一个漂亮的刻画。定义**梯度噪声尺度**
+
+$$
+B_{\text{crit}} = \frac{\text{tr}(H\Sigma)}{G^\top H G}
+$$
+
+其中 $G$ 是真实梯度、$\Sigma$ 是梯度的协方差、$H$ 是 Hessian。达到目标 loss 所需的步数 $S$ 与处理的样本数 $E$ 满足：
+
+$$
+\frac{S}{S_{\min}} \cdot \frac{E}{E_{\min}} = 1 \quad\text{其中}\quad \frac{S}{S_{\min}} = 1 + \frac{B_{\text{crit}}}{B}
+$$
+
+含义很直观：
+
+- $B \ll B_{\text{crit}}$：$S \approx S_{\min} B_{\text{crit}}/B$，批翻倍步数减半，**总算力不变**——加批是免费的加速。
+- $B \gg B_{\text{crit}}$：$S \approx S_{\min}$，步数不再减少，但每步算力线性增加——**纯浪费**。
+
+$B_{\text{crit}}$ 随训练进行而增大（模型变好，$\Sigma$ 相对 $G$ 变小），所以有些大规模训练会用**批大小递增**的调度（batch ramp-up）：训练早期用小批省算力，后期逐渐加大。本课不做这个，因为它会让学习率调度和数据加载都变复杂。
+
+**warmup 到底在防什么。** 有两种解释，都对：
+
+1. **自适应优化器的方差估计还没稳。** Adam 的二阶矩 $v$ 需要若干步才能给出可靠的估计。训练最初几步 $v$ 很小，导致有效步长 $\eta/\sqrt{v}$ 异常大。RAdam（2019）就是从这个角度提出的修正。
+2. **随机初始化的模型对大步长极其敏感。** 早期的 loss 曲面很陡，大步更新会把参数推到病态区域。
+
+这也解释了一个现象：**从已有 checkpoint 继续训练时，warmup 可以短很多**（几十步即可），因为模型已经在好区域了，优化器状态也可能是恢复的。这一点在 [T5.1 继续预训练](../05-midtrain/01-continued-pretrain.mdx) 会再用到。
+
+**WSD 为什么值得考虑。** Hu 等人（2024）的 MiniCPM 工作系统研究了 WSD：恒定段的 loss 下降比 cosine 慢，但**末段退火时会有一次陡降**，最终追平甚至超过同预算的 cosine。它的工程价值更大：
+
+- 恒定段的任意 checkpoint 都能拉出来退火，得到一个「可用模型」——不必等整条 cosine 跑完。
+- 想加训练量时直接延长恒定段即可。
+- 同一条主干可以分叉出多个退火实验（比如试不同的退火数据配比），共享前面的算力。
+
+</DeepDive>
+
+:::tip 本节要点
+- 峰值学习率先**查规模表**（0.5B 用 3e-4，模型大 10 倍降到约一半），再用 LR range test 验证——**取测试最低点的 1/3~1/10**。
+- 批大小和学习率必须**成对改动**：大批区间用平方根缩放 `lr ∝ sqrt(batch)`。
+- warmup **宁长勿短**（总步数的 0.5%~2%，或前 1~5 亿 token）；从 checkpoint 续训时可以大幅缩短。
+- 总步数已定死用 cosine；**可能中途加训练量或想做多组退火消融，就用 WSD**——这是选调度类型时最实际的考量。
+:::
+
+<Quiz questions={[
+  {
+    q: '你把全局批从 100 万 token 提到 400 万 token（4 倍），学习率该怎么调？',
+    options: [
+      '保持不变，批大小不影响学习率',
+      '按平方根缩放提到约 2 倍（大批区间用 lr ∝ sqrt(batch)）',
+      '提到 4 倍（线性缩放）',
+      '降到 1/4，因为每步吃的数据更多了',
+    ],
+    answer: 1,
+    explanation: '大模型预训练通常已经在接近临界批的区间，此时限制因素是损失曲面的曲率而非梯度噪声，经验上用平方根缩放：4 倍批对应 2 倍学习率。线性缩放只在远小于临界批的小批区间适用。批大小确实影响学习率，且方向是同向而非反向。',
+  },
+  {
+    q: '训练进行到 60% 时想把总 token 数从 30B 加到 50B，但用的是 cosine 调度。最大的问题是？',
+    options: [
+      '没有问题，改大 max_steps 就行',
+      'cosine 的曲线形状由 max_steps 决定，中途改会让学习率出现跳变；这正是「可能加训练量就该用 WSD」的原因',
+      '需要重新做 warmup',
+      '学习率会变成负数',
+    ],
+    answer: 1,
+    explanation: 'cosine 是一条从 peak 到 min 的固定曲线，形状完全由总步数决定。训练到 60% 时学习率已经降了不少，若把 max_steps 改大，同一步的目标学习率会突然跳高，破坏训练连续性。WSD 的恒定段就是为解决这个问题设计的——延长恒定段即可，随时想收尾就进入退火段。',
+  },
+  {
+    q: '训练前 300 步 loss 从 11 飙升到 15 然后变成 NaN。最该先做的调整是？',
+    options: [
+      '换一个优化器',
+      '把 warmup 步数加倍，还不行就把峰值学习率降一半——这是最典型的 warmup 不足 / 峰值过高',
+      '把 batch size 调小',
+      '检查数据是否有问题',
+    ],
+    answer: 1,
+    explanation: '开训早期发散几乎总是 warmup 太短或峰值学习率过高：随机初始化的模型对大步长极其敏感，且 Adam 的二阶矩估计还没稳定。先加长 warmup（成本几乎为零），再考虑降峰值。数据问题通常表现为训练中后期的孤立 spike，而不是开头就崩。',
+  },
+]} />
+
+## 延伸阅读
+
+- [An Empirical Model of Large-Batch Training (McCandlish et al., 2018)](https://arxiv.org/abs/1812.06162)——临界批大小的理论与测量方法。
+- [MiniCPM (Hu et al., 2024)](https://arxiv.org/abs/2404.06395)——WSD 调度的系统研究与退火实验。
+- 上篇 [2.4 梯度下降](/docs/neural-networks/gradient-descent)、[4.2 数据配比](/docs/pretraining/data-mix)——学习率直觉与退火的原理背景。
+- 下一节 [T3.4 优化器与正则](./04-optimizer.mdx)：AdamW 除了 lr，还有四个旋钮。

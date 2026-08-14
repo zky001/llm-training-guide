@@ -1,0 +1,355 @@
+---
+sidebar_position: 3
+title: T6.3 LoRA / QLoRA 实操
+description: r / alpha / target_modules / NF4 每个参数的实际影响，以及单张 24GB 卡微调大模型的完整配方。
+---
+
+# T6.3 LoRA / QLoRA 实操
+
+上篇 [5.7](/docs/post-training/lora) 和 [5.8](/docs/post-training/qlora) 讲了 <Term id="lora">LoRA</Term> 和 <Term id="qlora">QLoRA</Term> 的原理：冻结原参数、只训一张低秩「便利贴」；再把底座量化到 4 位，单卡就能微调几十 B 的模型。
+
+这一节讲**参数怎么填**：`r` 取多少、贴在哪些层、`alpha` 和 `r` 什么关系、NF4 有哪些坑。这是本课**最多人会真正用到**的一节。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 算显存<br/>决定 LoRA 还是 QLoRA"] --> B["2. 选 target_modules<br/>贴哪些层"]
+    B --> C["3. 定 r 和 alpha"]
+    C --> D["4. 设学习率<br/>比全参大一个数量级"]
+    D --> E["5. 训练<br/>只有 0.1% 参数在动"]
+    E --> F["6. 评测选点"]
+    F --> G["7. 合并或热插拔<br/>见 T8.1"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 用 [T0.3](../00-kickoff/03-budget.mdx) 的账判断底座要不要量化 | LoRA / QLoRA 决策 |
+| 2 | 决定给哪些线性层加适配器 | `target_modules` 列表 |
+| 3 | 定秩和缩放系数 | `r`、`lora_alpha` |
+| 4 | 设 LoRA 专用学习率 | 训练配置 |
+| 5 | 训练（可训练参数约 0.1%） | 适配器权重（几十 MB） |
+| 6 | 逐 epoch 评测 | 最优适配器 |
+| 7 | 合并回底座或保持热插拔 | 部署形态 |
+
+## 🧭 方法论
+
+### LoRA 还是 QLoRA
+
+| | LoRA | QLoRA |
+| --- | --- | --- |
+| 底座精度 | bf16（2 字节/参数） | **NF4（0.5 字节/参数）** |
+| 7B 模型显存 | 约 16 GB | 约 6 GB |
+| 训练速度 | 基准 | **慢 20%~40%**（量化-反量化开销） |
+| 效果 | 基准 | 接近，通常掉 0~1% |
+
+判断规则：**先算 `模型参数 × 2 字节 + 5 GB`（激活和适配器）；装得下就用 LoRA，装不下才上 QLoRA。** QLoRA 是「跑得动」的手段，不是免费优化。
+
+| 显存 | 能全参微调 | 能 LoRA | 能 QLoRA |
+| --- | --- | --- | --- |
+| 24 GB | 1.5B | 7B | **34B** |
+| 40 GB | 3B | 13B | 70B |
+| 80 GB | 7B | 34B | 180B |
+
+（2026 年量级估算，`seq=2048`、`micro_bs=1`、开重计算）
+
+### `target_modules`：贴在哪些层
+
+| 选择 | 可训练参数（7B、r=16） | 效果 | 什么时候用 |
+| --- | --- | --- | --- |
+| 只贴 `q_proj`, `v_proj`（原论文） | ~8M | 基准 | 复现老结果 |
+| 全部注意力（`q,k,v,o`） | ~17M | 略好 | — |
+| **全部线性层**（含 FFN 的 `gate,up,down`） | **~40M** | **最好** | **2026 年的默认** |
+
+关键事实（上篇 [5.7 节](/docs/post-training/lora)的实验 ③ 讲过）：**贴更多层几乎不增加显存**，因为显存大头是冻结的底座。所以「全部线性层」是默认选择，没有理由只贴注意力。
+
+**不要贴的层**：embedding、输出头、归一化层。前两者参数量巨大（`V×d`），贴上去违背 LoRA 省参数的初衷；归一化层只有 1 维，低秩分解没有意义。
+
+### `r` 和 `alpha`：两个旋钮的分工
+
+- **`r`（秩）**：便利贴的厚度，决定表达力。
+- **`lora_alpha`**：缩放系数，实际的更新幅度是 `alpha / r`。
+
+**经验规则：`alpha = 2r`。** 这样调 `r` 时更新幅度大致不变，不用重新调学习率。
+
+`r` 怎么选：
+
+| `r` | 适用 | 说明 |
+| --- | --- | --- |
+| 4 ~ 8 | 数据少（< 5000 条）、任务简单（改语气、改格式） | 过拟合风险低 |
+| **16 ~ 32** | **大多数情况** | 默认从 16 起步 |
+| 64 ~ 128 | 数据多（> 10 万条）、任务复杂（多领域、代码） | 接近全参效果 |
+| 256+ | 很少需要 | 不如直接全参 |
+
+**关键点：`r` 几乎不影响显存**（上篇 [5.7 节](/docs/post-training/lora)实验 ③），所以调它是在权衡「表达力 vs 过拟合」，不是在省显存。
+
+<LoraLab />
+
+拿这个实验验证本节的三个结论：① 点「全参微调」看基准显存；② 换 LoRA 看它塌下来；③ **把 `r` 从 1 拉到 256，注意显存几乎不动**——这就是「`r` 不是省显存的旋钮」的直观证据。
+
+### LoRA 灌不进新知识
+
+这是 LoRA 最重要的边界，必须说清楚：
+
+| 任务类型 | LoRA 效果 |
+| --- | --- |
+| 改语气、格式、拒答边界 | **很好** |
+| 学会一种新的输出结构（JSON、工具调用） | **很好** |
+| 适应一个新领域的表达习惯 | 好 |
+| 灌输大量新事实知识 | **差** |
+| 学一门模型几乎没见过的语言 | **差** |
+
+原因是低秩假设：LoRA 假设微调带来的改动集中在少数几个方向上。改倾向确实如此，但灌知识需要在参数空间里做大量分散的改动，低秩装不下。
+
+**所以：想让模型知道新事实，用 <Term id="continued-pretraining">继续预训练</Term>（[T5.1](../05-midtrain/01-continued-pretrain.mdx)）或 RAG（[中篇](/kb/intro)），不要指望 LoRA。**
+
+## 💻 核心代码
+
+### LoRA 配置
+
+```python
+# scripts/train_lora.py —— LoRA / QLoRA 微调
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
+from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
+
+# ★ 2026 年的默认：贴全部线性层，不贴 embedding / 输出头 / 归一化
+ALL_LINEAR = ["q_proj", "k_proj", "v_proj", "o_proj",     # 注意力
+              "gate_proj", "up_proj", "down_proj"]         # FFN（SwiGLU 三件套）
+
+def build_lora_model(base: str, use_qlora=False, r=16, alpha=32, dropout=0.05):
+    if use_qlora:
+        # QLoRA：底座量化到 4 位
+        bnb = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",            # ★ NF4 比 fp4 更贴合权重的正态分布
+            bnb_4bit_compute_dtype=torch.bfloat16, # ★ 计算时反量化到 bf16
+            bnb_4bit_use_double_quant=True,        # 二次量化：连量化常数也压缩，再省约 0.4 位/参数
+        )
+        model = AutoModelForCausalLM.from_pretrained(
+            base, quantization_config=bnb, torch_dtype=torch.bfloat16,
+            attn_implementation="sdpa")
+        # ★ 必须调用：转换 norm 层到 fp32、开启梯度检查点、处理输入梯度
+        model = prepare_model_for_kbit_training(model, use_gradient_checkpointing=True)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(
+            base, torch_dtype=torch.bfloat16, attn_implementation="sdpa").cuda()
+        model.gradient_checkpointing_enable()
+
+    cfg = LoraConfig(
+        r=r,
+        lora_alpha=alpha,             # ★ 经验规则 alpha = 2r
+        lora_dropout=dropout,         # 数据少时 0.05~0.1，数据多时 0
+        target_modules=ALL_LINEAR,
+        bias="none",                  # 不训练 bias（几乎没收益）
+        task_type="CAUSAL_LM",
+        use_rslora=False,             # r > 64 时可以试 True，见 DeepDive
+    )
+    model = get_peft_model(model, cfg)
+    model.print_trainable_parameters()   # 应该显示约 0.1%~1%
+    return model
+```
+
+### 手写一遍 LoRA（理解内部机制）
+
+```python
+# src/lora.py —— 最小 LoRA 实现，看清 alpha/r 的作用位置
+import math, torch, torch.nn as nn
+
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, r=16, alpha=32, dropout=0.05):
+        super().__init__()
+        self.base = base
+        for p in self.base.parameters():
+            p.requires_grad = False              # ★ 冻结底座
+
+        self.r, self.scaling = r, alpha / r      # ★ 更新幅度 = alpha/r
+        self.lora_A = nn.Linear(base.in_features,  r, bias=False)
+        self.lora_B = nn.Linear(r, base.out_features, bias=False)
+        self.dropout = nn.Dropout(dropout)
+
+        # ★ 两个初始化缺一不可：
+        #   A 随机（否则 B 的梯度恒为 0，永远训不动）
+        #   B 置零（保证训练起点 BA=0，模型与原底座完全一致）
+        nn.init.kaiming_uniform_(self.lora_A.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_B.weight)
+
+    def forward(self, x):
+        return self.base(x) + self.lora_B(self.lora_A(self.dropout(x))) * self.scaling
+
+    @torch.no_grad()
+    def merge(self):
+        """把便利贴加回底座——推理零额外开销（见 T8.1）"""
+        delta = self.lora_B.weight @ self.lora_A.weight * self.scaling
+        self.base.weight.data += delta.to(self.base.weight.dtype)
+        return self.base
+```
+
+### 显存实测
+
+```python
+# scripts/lora_memory.py —— 实测三种方式的显存
+import torch
+
+def measure(build_fn, batch_fn, label: str):
+    torch.cuda.empty_cache(); torch.cuda.reset_peak_memory_stats()
+    model = build_fn()
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=2e-4)
+
+    for _ in range(3):
+        ids, labels = batch_fn()
+        out = model(input_ids=ids, labels=labels)
+        out.loss.backward(); opt.step(); opt.zero_grad(set_to_none=True)
+
+    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    total = sum(p.numel() for p in model.parameters())
+    print(f"{label:<12} 峰值 {torch.cuda.max_memory_allocated()/2**30:>6.2f} GiB "
+          f"| 可训练 {trainable/1e6:>7.1f}M / {total/1e9:.2f}B ({trainable/total:.2%})")
+    del model, opt; torch.cuda.empty_cache()
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `r` | 便利贴的秩 | **16**（默认起点） | 调大 → 表达力强、易过拟合；**显存几乎不变** | 数据多或任务复杂时提到 32~64 |
+| `lora_alpha` | 缩放系数 | **`2r`** | 实际幅度是 `alpha/r`；固定这个比例就不用重调 lr | 跟着 `r` 走 |
+| `target_modules` | 贴哪些层 | **全部线性层** | 贴更多几乎不增显存，效果更好 | 几乎总用全部 |
+| `lora_dropout` | 适配器 dropout | 数据少 0.05~0.1；数据多 0 | 调大 → 正则更强 | 过拟合时提高 |
+| `peak_lr` | 学习率 | **1e-4 ~ 3e-4** | 比全参**大一个数量级** | 学不动时提高 |
+| `bias` | 是否训 bias | `"none"` | 训了几乎没收益 | 不动 |
+| `use_rslora` | 用 `alpha/√r` 缩放 | `r > 64` 时可试 `True` | 大 `r` 下更稳 | 用大秩时 |
+| `bnb_4bit_quant_type` | 量化类型 | **`"nf4"`** | `fp4` 效果略差 | 不动 |
+| `bnb_4bit_use_double_quant` | 二次量化 | `True` | 再省约 0.4 位/参数，几乎无损 | 显存紧时开 |
+| `bnb_4bit_compute_dtype` | 计算精度 | `bfloat16` | 用 fp16 可能溢出 | 不动 |
+
+**三档配方**：
+
+| | 单卡 24GB 试水 | 本课 base（0.5B SFT） | 单卡微调 34B |
+| --- | --- | --- | --- |
+| 方式 | LoRA | LoRA | **QLoRA** |
+| 底座 | 7B | 0.5B | 34B |
+| `r` / `alpha` | 16 / 32 | 16 / 32 | 32 / 64 |
+| `target_modules` | 全部线性层 | 全部线性层 | 全部线性层 |
+| `lora_dropout` | 0.05 | 0.05 | 0.05 |
+| `peak_lr` | 2e-4 | 2e-4 | 1e-4 |
+| `micro_bs × accum` | 4 × 4 | 8 × 4 | 1 × 16 |
+| 梯度检查点 | 开 | 关 | **必开** |
+| 峰值显存 | ~16 GB | ~4 GB | ~22 GB |
+| 适配器文件大小 | ~40 MB | ~9 MB | ~250 MB |
+| 耗时（2026 年估算） | 2 小时 | 40 分钟 | 8~12 小时 |
+
+:::caution 常见坑
+- **现象**：LoRA 训了几百步，loss 几乎不降。**原因**：学习率照搬了全参的 1e-5。**怎么办**：LoRA 用 1e-4 ~ 3e-4，比全参**大一个数量级**——可训练参数只有 0.1%，梯度信号弱。
+- **现象**：QLoRA 训练时报错 `element 0 of tensors does not require grad`。**原因**：忘了调用 `prepare_model_for_kbit_training`。**怎么办**：量化模型的输入需要显式开启梯度（`enable_input_require_grads`），这个函数会处理好这些细节。
+- **现象**：想用 LoRA 教模型公司内部的 300 条规章制度，效果很差。**原因**：LoRA 灌不进新知识。**怎么办**：用 RAG（[中篇](/kb/intro)）；或者如果数据量够（> 1 亿 token）用继续预训练（[T5.1](../05-midtrain/01-continued-pretrain.mdx)）。
+- **现象**：把 `r` 从 16 提到 128 想省显存。**原因**：搞反了——`r` 几乎不影响显存。**怎么办**：显存大头是冻结的底座；`r` 调的是表达力和过拟合的权衡。要省显存该上 QLoRA。
+- **现象**：QLoRA 比 LoRA 慢很多。**原因**：每次前向都要把 4 位权重反量化到 bf16。**怎么办**：这是预期的 20%~40% 开销。显存够就用 LoRA。
+- **现象**：训好的适配器加载后效果和训练时不一样。**原因**：`r`、`alpha`、`target_modules` 必须与训练时完全一致。**怎么办**：`adapter_config.json` 会随适配器一起保存，加载时用 `PeftModel.from_pretrained` 而不是手工构造配置。
+- **现象**：合并适配器后模型效果下降。**原因**：QLoRA 的底座是量化过的，直接合并会把量化误差固化。**怎么办**：**QLoRA 训练的适配器要合并到未量化的原始底座上**（见 [T8.1](../08-ship/01-export.mdx)）。
+:::
+
+<DeepDive title="NF4 的设计、双重量化的账，以及 r 的选择依据">
+
+**NF4 为什么比均匀量化好。** 神经网络的权重近似服从零均值正态分布。均匀量化（fp4）把 $[-\max, \max]$ 等分成 16 档，但权重大量集中在 0 附近——中间几档挤满了值，两端的档几乎没用到。
+
+<Term id="nf4">NF4</Term>（4-bit NormalFloat）的做法是让**每一档承载相同的概率质量**：取标准正态分布的 16 个等分位点作为量化刻度。这样 0 附近刻度密、两端刻度疏，正好匹配权重的实际分布。
+
+Dettmers 等人（2023）的实验显示，NF4 相比 fp4 在同样 4 位下有可测量的效果优势，且接近 bf16 的表现。
+
+**双重量化省了多少。** 量化是分块做的（每 64 个权重一组，各有一个 fp32 的缩放常数）。这些常数本身也占空间：
+
+$$
+\frac{32 \text{ 位}}{64 \text{ 个权重}} = 0.5 \text{ 位/权重}
+$$
+
+在 4 位量化的基础上多了 12.5%。双重量化把这些 fp32 常数再量化到 8 位（每 256 个常数一组）：
+
+$$
+\frac{8}{64} + \frac{32}{64 \times 256} \approx 0.127 \text{ 位/权重}
+$$
+
+省下约 0.37 位/权重。对 70B 模型是约 3.2 GB——不小的数字，而且几乎无损。
+
+**`r` 的选择依据。** LoRA 论文的核心观察是：微调带来的权重改变 $\Delta W$ 的「内在秩」很低。他们测量了不同 $r$ 下子空间的重合度，发现 $r=8$ 捕获的方向与 $r=64$ 高度重合——**多出来的秩学到的主要是噪声**。
+
+但这个结论有适用范围：
+
+| 情况 | 内在秩 | 建议 `r` |
+| --- | --- | --- |
+| 改语气、格式 | 很低 | 4 ~ 16 |
+| 单一领域适应 | 低 | 16 ~ 32 |
+| 多任务混合微调 | 中 | 32 ~ 64 |
+| 跨语言、跨模态 | 高 | 64+，或考虑全参 |
+
+**判断方法**：从 `r=16` 开始，如果训练 loss 明显高于全参基线（差距超过 0.1），说明容量不足，翻倍试试。
+
+**rsLoRA：为什么大 `r` 下要改缩放。** 标准 LoRA 用 $\frac{\alpha}{r}$ 缩放。Kalajdzievski（2023）指出这个缩放在大 $r$ 时会让梯度过小，导致大秩反而学不动。改用 $\frac{\alpha}{\sqrt{r}}$ 后，大 $r$ 的效果才真正随 $r$ 提升。
+
+**实践建议**：`r ≤ 64` 用标准缩放；`r > 64` 开 `use_rslora=True`。
+
+**LoRA 到底省了多少算力（重要澄清）。** 上篇 [5.7 节](/docs/post-training/lora)强调过一遍，这里再算一次：
+
+| | 全参 | LoRA |
+| --- | --- | --- |
+| 前向 | $2N$ | $2N$（底座照样要算） |
+| 反向对输入的梯度 | $2N$ | $2N$（**照样要穿过整个网络**） |
+| 反向对权重的梯度 | $2N$ | $2P \ll 2N$ |
+| **合计** | $6N$ | 约 $4N$ |
+
+**LoRA 只省了约 1/3 的计算**，训练速度不会快十倍。它省的是**显存**（梯度和优化器状态从 $14N$ 降到 $14P$）。这是初学者最常见的误解。
+
+**多适配器热插拔的工程价值。** 一个 7B 底座（14 GB）+ 100 个适配器（每个 40 MB，共 4 GB）= 18 GB，就能服务 100 个定制模型。如果每个都是全参微调版本，需要 1.4 TB。这个数量级的差异是 LoRA 在生产环境流行的主要原因，而不是训练时省的那点显存。
+
+</DeepDive>
+
+:::tip 本节要点
+- 默认配方：**`target_modules` = 全部线性层、`r=16`、`alpha=2r`、`lr=2e-4`、`dropout=0.05`**——从这套起步，不满意再调 `r`。
+- **`r` 几乎不影响显存**（大头是冻结的底座），调它是在权衡表达力与过拟合；要省显存该上 QLoRA。
+- **LoRA 改倾向在行，灌知识吃力**——想让模型知道新事实，用继续预训练或 RAG，别指望 LoRA。
+- LoRA 省的是显存不是算力（约 $6N \to 4N$），训练速度不会同比变快；QLoRA 还要额外慢 20%~40%。
+:::
+
+<Quiz questions={[
+  {
+    q: '你用 LoRA 微调，把 `r` 从 16 提到 128，期望显存下降。会发生什么？',
+    options: [
+      '显存确实会下降',
+      '显存几乎不变——大头是冻结的底座权重，适配器再厚也是零头；r 影响的是表达力和过拟合风险',
+      '显存会翻 8 倍',
+      '训练会报错',
+    ],
+    answer: 1,
+    explanation: 'LoRA 的显存构成是「冻结底座（不可省）+ 极小的可训练状态」。r=16 到 r=128 只让适配器从几千万参数变成几亿参数中的一小部分，相对底座仍是零头。要省显存的正确手段是 QLoRA（把底座从 2 字节压到 0.5 字节）。',
+  },
+  {
+    q: '公司想让模型掌握 300 页内部规章制度的具体条款。用 LoRA 微调是否合适？',
+    options: [
+      '合适，LoRA 就是为这种场景设计的',
+      '不合适——LoRA 的低秩假设适合改变行为倾向，灌输大量新事实需要参数空间里分散的改动，低秩装不下；应该用 RAG，或数据量够（>1 亿 token）时用继续预训练',
+      '合适，但要把 r 提到 256',
+      '合适，但要用 QLoRA',
+    ],
+    answer: 1,
+    explanation: 'LoRA 假设微调改动集中在少数几个方向——这对「改语气、改格式、学一种输出结构」成立，对「记住 300 页具体条款」不成立。而且条款会变，训进参数里改不动。这类需求首选 RAG（中篇）。提高 r 或换 QLoRA 都不改变低秩假设这个根本限制。',
+  },
+  {
+    q: '关于 LoRA 的训练速度，下面哪个说法正确？',
+    options: [
+      '可训练参数少 1000 倍，所以训练快 1000 倍',
+      '反向传播仍要穿过整个冻结网络，只省掉「对权重求梯度」这一项，计算量从约 6N 降到约 4N——只快约 1/3；LoRA 省的主要是显存',
+      'LoRA 比全参微调慢',
+      '速度完全相同',
+    ],
+    answer: 1,
+    explanation: '前向要完整算（底座在计算图里），反向对输入的梯度也要逐层传回去（否则前面的适配器拿不到梯度），只有「对权重求梯度」这一项省了。所以计算量约从 6N 降到 4N。真正的收益在显存：梯度和优化器状态从 14N 字节降到 14P，P 只有 N 的千分之一量级。',
+  },
+]} />
+
+## 延伸阅读
+
+- [QLoRA (Dettmers et al., 2023)](https://arxiv.org/abs/2305.14314)——NF4、双重量化与分页优化器的完整方案。
+- [A Rank Stabilization Scaling Factor for LoRA (Kalajdzievski, 2023)](https://arxiv.org/abs/2312.03732)——大秩下为什么要改用 `alpha/√r`。
+- [PEFT 文档](https://huggingface.co/docs/peft)——本节代码用到的库。
+- 上篇 [5.7 LoRA](/docs/post-training/lora)、[5.8 QLoRA](/docs/post-training/qlora)——原理与交互实验。
+- 下一节 [T6.4 偏好数据与奖励模型](./04-reward-model.mdx)：SFT 之后再上一个台阶。

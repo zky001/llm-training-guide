@@ -1,0 +1,365 @@
+---
+sidebar_position: 1
+title: T6.1 SFT 数据：对话模板与 loss mask
+description: 对话怎么拼成 token、哪些位置该算损失、多轮怎么摆、数据要多少条——SFT 最容易做错的一步。
+---
+
+# T6.1 SFT 数据：对话模板与 loss mask
+
+预训练完的模型是个<Term id="base-model">基座</Term>：给它「今天天气怎么样？」，它会接着写「今天天气怎么样？这是很多人早上起床后的第一个问题……」——它在**续写**，不是在**回答**。
+
+上篇 [5.2 节](/docs/post-training/sft)讲了 <Term id="sft">SFT</Term> 的原理。这一节讲工程：**怎么把「问题-回答」变成模型能训的 token 序列**。
+
+这一步的两个核心概念——<Term id="chat-template">对话模板</Term>和 <Term id="loss-mask">loss mask</Term>——是 SFT 里最容易做错、错了又最难发现的地方。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 收集/构造对话数据"] --> B["2. 质量筛选<br/>比数量重要得多"]
+    B --> C["3. 定对话模板<br/>训练与推理必须一致"]
+    C --> D["4. 渲染成 token 序列"]
+    D --> E["5. 构造 loss mask<br/>只对助手回答算损失"]
+    E --> F["6. 打包或补白<br/>SFT 要隔断文档"]
+    F --> G["7. 三项自检<br/>解码/mask/长度分布"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 拿到 `[{role, content}]` 形式的对话 | 原始 SFT 数据 |
+| 2 | 按质量筛选（**宁缺毋滥**） | 精选数据集 |
+| 3 | 确定角色标记和分隔符 | `chat_template` |
+| 4 | 应用模板得到 token id | `input_ids` |
+| 5 | 标记哪些位置参与损失 | `labels`（不算的位置填 -100） |
+| 6 | 组装成定长 batch | 训练样本 |
+| 7 | 验证渲染和 mask 都正确 | 自检通过 |
+
+## 🧭 方法论
+
+### 对话模板：训练和推理必须一模一样
+
+模板就是把 `[{role: "user", content: "你好"}]` 变成一串 token 的规则。一个常见的形式：
+
+```text
+<|im_start|>system
+你是一个有帮助的助手。<|im_end|>
+<|im_start|>user
+今天天气怎么样？<|im_end|>
+<|im_start|>assistant
+我没有实时天气数据……<|im_end|>
+```
+
+**唯一的铁律：训练时用什么模板，推理时就必须用什么模板。** 差一个换行、少一个空格，模型的表现就会明显下降——因为它学到的是「看到这个精确的前缀，就该开始回答」。
+
+这也是 [T1.4](../01-data/04-tokenizer.mdx) 强调**提前预留特殊 token** 的原因：`<|im_start|>` 这类标记如果不是词表里的单个 token，会被拆成好几个碎片，模型学起来吃力。
+
+### loss mask：只对回答算损失
+
+这是 SFT 与预训练最本质的区别。
+
+| 位置 | 算损失吗 | 为什么 |
+| --- | --- | --- |
+| 系统提示 | **不算** | 它是输入，不是要模型学会生成的东西 |
+| 用户问题 | **不算** | 同上 |
+| 助手回答 | **算** | 这才是我们要教的 |
+| `<\|im_end\|>`（回答结尾） | **算** | 模型必须学会「说完了该停」 |
+
+不做 mask（对所有 token 都算损失）的后果：模型会学着「生成用户会问的问题」，浪费了一部分容量在无关的目标上。实测差异不算巨大但确实存在，而且**回答结尾的 `<|im_end|>` 必须算损失**——不算的话模型不知道什么时候该停，会一直说下去。
+
+### 数据量与质量：质量压倒数量
+
+SFT 阶段最反直觉的经验：**几千条精选数据往往优于几十万条粗糙数据。**
+
+| 数据量 | 效果 | 说明 |
+| --- | --- | --- |
+| 1000 条以下 | 能学会格式，但覆盖面窄 | 快速验证流程够用 |
+| **5000 ~ 5 万条** | **甜点区** | 格式、语气、常见任务都能覆盖 |
+| 5 万 ~ 50 万条 | 继续提升，但边际收益递减 | 需要保证质量不下降 |
+| 100 万条以上 | 除非质量极高，否则可能变差 | 低质数据会稀释高质数据 |
+
+判断规则：**先用 5000 条精选数据跑通并评测，再考虑加量。** 加量时每次翻倍，评测确认有提升才继续。
+
+### 多轮对话怎么摆
+
+一段 3 轮对话有两种做法：
+
+| 做法 | 样本数 | 损失覆盖 | 效率 |
+| --- | --- | --- | --- |
+| **整段一个样本**（推荐） | 1 | 三轮回答**全部**算损失 | 高 |
+| 拆成 3 个样本（每轮一个） | 3 | 每个样本只算最后一轮 | 低（前缀重复计算） |
+
+整段做法只要 mask 构造正确，就能同时训到三轮回答，效率高三倍。**唯一要注意的是超长对话要截断**——从**前面**截（保留最近的轮次和最后的回答），而不是从后面截。
+
+:::caution 这个类比在哪里不准确
+把 SFT 说成「教模型回答问题」容易让人以为它在灌输知识——不是。SFT 教的是**格式和行为**：什么时候该回答、用什么语气、答案怎么组织、什么时候该拒绝。
+
+知识几乎全部来自预训练。这有个重要推论：**如果 SFT 数据里包含模型不知道的事实，你实际上是在教它「自信地编造」**——因为模型学到的是「面对这类问题要给出这种形式的确定回答」，而它并不真的知道答案。这是 SFT 阶段最容易引入幻觉的路径（上篇 [5.6 节](/docs/post-training/limits)详谈）。
+:::
+
+## 💻 核心代码
+
+### 模板渲染与 mask 构造
+
+```python
+# src/sft/template.py —— 对话模板与 loss mask
+IM_START, IM_END = "<|im_start|>", "<|im_end|>"
+
+def render(messages: list[dict], tokenizer, add_generation_prompt=False):
+    """把 [{role, content}] 渲染成 (input_ids, labels)。
+       ★ labels 里 -100 表示「不算损失」（PyTorch cross_entropy 的 ignore_index）"""
+    ids, labels = [], []
+
+    def add(text: str, learn: bool):
+        t = tokenizer.encode(text, add_special_tokens=False).ids
+        ids.extend(t)
+        labels.extend(t if learn else [-100] * len(t))
+
+    for m in messages:
+        # 角色头部永远不算损失（它是格式，不是内容）
+        add(f"{IM_START}{m['role']}\n", learn=False)
+        if m["role"] == "assistant":
+            # ★ 助手的内容和结尾标记都要算损失——
+            #   不学 <|im_end|> 模型就不知道什么时候停
+            add(m["content"], learn=True)
+            add(f"{IM_END}\n", learn=True)
+        else:
+            add(m["content"], learn=False)
+            add(f"{IM_END}\n", learn=False)
+
+    if add_generation_prompt:      # 推理时用：让模型从这里开始生成
+        add(f"{IM_START}assistant\n", learn=False)
+
+    return ids, labels
+
+
+def truncate(ids, labels, max_len: int, keep_tail=True):
+    """★ 超长时从「前面」截——保留最近的轮次和最后的回答。
+       从后面截会把要学的回答砍掉，等于这条数据白费。"""
+    if len(ids) <= max_len:
+        return ids, labels
+    if keep_tail:
+        return ids[-max_len:], labels[-max_len:]
+    return ids[:max_len], labels[:max_len]
+```
+
+### 数据集与批处理
+
+```python
+# src/sft/dataset.py —— SFT 数据集
+import json, torch
+from torch.utils.data import Dataset
+
+class SFTDataset(Dataset):
+    def __init__(self, path, tokenizer, max_len=2048, min_answer_tokens=8):
+        self.samples = []
+        skipped = 0
+        for line in open(path, encoding="utf-8"):
+            msgs = json.loads(line)["messages"]
+            ids, labels = render(msgs, tokenizer)
+            ids, labels = truncate(ids, labels, max_len)
+
+            # ★ 截断后如果没有可学的 token 了，这条样本就是废的
+            n_learn = sum(l != -100 for l in labels)
+            if n_learn < min_answer_tokens:
+                skipped += 1
+                continue
+            self.samples.append((ids, labels))
+        print(f"载入 {len(self.samples):,} 条，跳过 {skipped:,} 条（截断后无有效标签）")
+
+    def __len__(self): return len(self.samples)
+    def __getitem__(self, i): return self.samples[i]
+
+
+def collate(batch, pad_id: int):
+    """补白到本批最长。★ 注意三样东西都要处理：
+       input_ids 补 pad、labels 补 -100、attention_mask 标记有效位置。"""
+    maxlen = max(len(ids) for ids, _ in batch)
+    input_ids, labels, attn = [], [], []
+    for ids, lab in batch:
+        pad = maxlen - len(ids)
+        input_ids.append(ids + [pad_id] * pad)
+        labels.append(lab + [-100] * pad)          # ★ 补白位置绝不能算损失
+        attn.append([1] * len(ids) + [0] * pad)
+    return (torch.tensor(input_ids), torch.tensor(labels), torch.tensor(attn))
+```
+
+### 打包版本（数据量大时用）
+
+```python
+# src/sft/packing.py —— SFT 的打包：省算力但必须隔断文档
+def pack_samples(samples, max_len=2048):
+    """把多条短对话拼进一个定长样本。
+       ★ 与预训练打包的关键区别：必须记录每条样本的边界，
+         配合文档级注意力遮罩，防止第 2 条对话看到第 1 条的内容。
+         SFT 数据量小，一次串味的相对影响远大于预训练（见 T3.1）。"""
+    packed, cur_ids, cur_labels, cur_seg = [], [], [], []
+    seg_id = 0
+    for ids, labels in samples:
+        if len(cur_ids) + len(ids) > max_len and cur_ids:
+            packed.append((cur_ids, cur_labels, cur_seg))
+            cur_ids, cur_labels, cur_seg, seg_id = [], [], [], 0
+        cur_ids.extend(ids); cur_labels.extend(labels)
+        cur_seg.extend([seg_id] * len(ids))       # 段 id：同段内才允许互相看到
+        seg_id += 1
+    if cur_ids:
+        packed.append((cur_ids, cur_labels, cur_seg))
+    return packed
+
+
+def build_block_mask(seg_ids: torch.Tensor):
+    """由段 id 构造块对角遮罩：位置 i 只能看到同段且不在其后的位置"""
+    same_seg = seg_ids[:, None] == seg_ids[None, :]
+    causal = torch.tril(torch.ones_like(same_seg))
+    return same_seg & causal.bool()
+```
+
+### 三项自检
+
+```python
+# scripts/check_sft_data.py —— SFT 数据自检，开训前必跑
+def check(dataset, tokenizer, n=3):
+    """① 解码看渲染对不对 ② 检查 mask 位置 ③ 看长度分布"""
+    import numpy as np
+
+    # ① 把第一条样本完整打印出来——肉眼看模板对不对
+    ids, labels = dataset[0]
+    print("=== 渲染结果 ===")
+    print(tokenizer.decode(ids))
+
+    # ② 只解码「算损失」的部分，应该正好是助手的回答
+    learn_ids = [i for i, l in zip(ids, labels) if l != -100]
+    print("\n=== 参与损失的部分（应该只有助手回答 + 结束标记）===")
+    print(tokenizer.decode(learn_ids))
+
+    # ③ 统计：损失覆盖率与长度分布
+    ratios, lengths = [], []
+    for ids, labels in dataset.samples[:2000]:
+        ratios.append(sum(l != -100 for l in labels) / len(labels))
+        lengths.append(len(ids))
+    print(f"\n损失覆盖率：均值 {np.mean(ratios):.1%}"
+          f"（典型 25%~50%；过低说明回答太短或 mask 写错）")
+    print(f"长度分布：中位 {int(np.median(lengths))} | "
+          f"p95 {int(np.percentile(lengths, 95))} | 最长 {max(lengths)}")
+    print(f"超过 max_len 被截断的比例："
+          f"{sum(l >= 2048 for l in lengths)/len(lengths):.1%}")
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `max_len` | 单条样本最大长度 | 2048 ~ 4096 | 调大 → 长对话不被截但显存涨 | 看长度分布的 p95 |
+| 截断方向 | 超长时砍哪头 | **保留末尾** | 砍错方向会把要学的回答砍掉 | 固定不变 |
+| `min_answer_tokens` | 有效标签下限 | 8 | 太低 → 留下无效样本 | 一般不动 |
+| 是否 mask 用户输入 | — | **是** | 不 mask → 模型学着生成问题，浪费容量 | 固定不变 |
+| `<\|im_end\|>` 是否算损失 | — | **是** | 不算 → 模型不知道何时停止 | **绝不能省** |
+| 多轮处理 | 整段 vs 拆分 | **整段** | 拆分效率低三倍 | 固定不变 |
+| 是否打包 | — | 数据多时打包 | 打包必须配段遮罩 | 数据量小时不必打包 |
+| 数据量 | 精选样本条数 | **5000 ~ 5 万** | 超过 5 万要保证质量不下降 | 逐步翻倍加量 |
+
+**三档配方**：
+
+| | 快速试水 | 认真出活（本课 base） | 追求上限 |
+| --- | --- | --- | --- |
+| 数据量 | 2000 条 | **8 万条** | 50 万条 |
+| 数据来源 | 公开指令数据集抽样 | 公开集精选 + 自建业务数据 | 加合成数据（[T6.4](./04-reward-model.mdx) 的拒绝采样） |
+| `max_len` | 1024 | 2048 | 4096 |
+| 多轮比例 | 10% | 30% | 40% |
+| 是否打包 | 否 | 是（配段遮罩） | 是 |
+| 人工审核 | 抽 50 条 | **抽 300 条，多人交叉** | 全量分层抽检 |
+| 准备耗时 | 1 小时 | 1~2 周（主要在数据） | 1~2 个月 |
+
+:::caution 常见坑
+- **现象**：模型回答完之后停不下来，一直往下写。**原因**：`<|im_end|>` 没有算损失。**怎么办**：结束标记必须在 `labels` 里（不是 -100）。**这是 SFT 最常见的单点错误**，症状极其明显。
+- **现象**：模型输出里混着 `<|im_start|>user` 这样的标记，自问自答。**原因**：mask 写反了，或者用户部分也算了损失。**怎么办**：跑自检脚本的第 ② 项——解码出来的「参与损失部分」应该**只有助手回答**。
+- **现象**：SFT 之后模型表现很怪，答非所问。**原因**：推理时用的模板和训练时不一致（少个换行、`system` 位置不同）。**怎么办**：把模板固化成一个函数，训练和推理**调用同一份代码**；导出模型时把 `chat_template` 写进 `tokenizer_config.json`（[T8.1](../08-ship/01-export.mdx)）。
+- **现象**：损失覆盖率只有 5%。**原因**：多半是长对话被截断后只剩下用户输入，或者数据里回答特别短。**怎么办**：检查截断方向（要保留末尾）；覆盖率的健康区间是 25%~50%。
+- **现象**：打包之后效果变差。**原因**：没做段遮罩，第 2 条对话「看到」了第 1 条。**怎么办**：SFT 必须做段遮罩——数据量只有几万条，一次串味的相对影响远大于预训练的亿分之一。
+- **现象**：模型开始一本正经地编造事实。**原因**：SFT 数据里有模型不知道的知识，等于教它「自信地回答不知道的东西」。**怎么办**：SFT 数据的事实性要严格把关；不确定的内容宁可用「我不确定」这样的回答来示范（上篇 [5.6 节](/docs/post-training/limits)）。
+:::
+
+<DeepDive title="为什么 mask 用户输入有效，以及模板设计的细节">
+
+**mask 的数学含义。** SFT 优化的是条件似然：
+
+$$
+\mathcal{L} = -\sum_{t \in \text{assistant}} \log P(x_t \mid x_{<t})
+$$
+
+注意求和只在助手 token 上。用户 token 仍然参与前向（作为条件 $x_{<t}$ 的一部分），只是不出现在损失里。所以 mask **不减少计算量**，只改变优化目标。
+
+如果不 mask，目标变成对所有 token 求和，等于同时训练两个任务：「生成回答」和「生成用户会问的问题」。后者对最终目标无益，还会占用模型容量。实测差异通常在几个百分点——不是灾难，但没理由不做对。
+
+**为什么 `<|im_end|>` 必须算损失。** 生成时模型靠输出 EOS 或结束标记来停止。如果这个标记在训练中从未作为「要预测的目标」出现，模型就学不会在恰当位置输出它，只能靠外部的 `max_new_tokens` 硬截断——表现为回答后面拖着一堆废话。
+
+**模板设计的三个细节：**
+
+1. **角色名要用完整词而不是缩写。** `assistant` 比 `a` 好，因为前者在预训练里见过大量语义关联，模型更容易理解这个位置的含义。
+2. **换行符要一致。** `<|im_start|>user\n` 里的 `\n` 是模板的一部分，训练推理必须完全一致。这是最常见的「差一点」错误。
+3. **系统提示的位置。** 主流做法是放在最前面。如果你的应用会用多种系统提示，训练数据里也要覆盖多种——只用一种系统提示训练，模型会对它过拟合，换一个系统提示就失效。
+
+**关于「几千条就够」的证据。** Zhou 等人（2023）的 LIMA 工作用 1000 条精心挑选的样本做 SFT，效果接近用几万条数据训练的模型。他们提出的「表面对齐假说」认为：模型的知识和能力几乎全部在预训练阶段获得，SFT 只是**教它用哪种格式把已有能力表达出来**——而学一种格式不需要很多样本。
+
+这个假说有两个实践推论：
+
+- **数据质量 >> 数据数量。** 一条格式规范、事实正确、推理完整的样本，价值超过一百条粗糙样本。
+- **多样性 > 重复。** 5000 条覆盖 50 种任务，好过 5 万条集中在 5 种任务。
+
+**关于打包的段遮罩实现。** 现代实现有两条路：
+
+1. **构造 `(T, T)` 的布尔遮罩**传给注意力——简单但内存占 $O(T^2)$，且会让 FlashAttention 退回慢路径。
+2. **变长注意力（varlen）接口**——把多条样本的长度传给 FlashAttention 的 `flash_attn_varlen_func`，它内部按段处理。这是效率最高的方式，主流训练框架都支持。
+
+**SFT 与预训练在打包上的取舍差异**（[T3.1](../03-pretrain-loop/01-dataloader.mdx) 讲过）值得再强调一遍：预训练有几亿篇文档，串味被平均掉；SFT 只有几万条，同一条数据可能被看好几遍，串味的影响被放大——**所以 SFT 必须做段遮罩，预训练可以不做**。
+
+</DeepDive>
+
+:::tip 本节要点
+- **训练与推理必须用完全相同的模板**，差一个换行都会明显掉效果；把模板固化成一个函数，两边调用同一份代码。
+- loss mask 只对助手回答算损失，**但结束标记 `<|im_end|>` 必须算**——不算的话模型不知道何时停止，这是 SFT 最常见的单点错误。
+- 数据**质量压倒数量**：5000 条精选优于 50 万条粗糙；先用 5000 条跑通评测，再每次翻倍加量并验证。
+- SFT 教的是格式和行为不是知识；**数据里含模型不知道的事实 = 在教它自信地编造**。
+:::
+
+<Quiz questions={[
+  {
+    q: 'SFT 后的模型回答完问题还会继续输出无关内容，停不下来。最可能的原因是？',
+    options: [
+      '学习率太高',
+      '结束标记 `<|im_end|>` 没有算进 loss（labels 里被设成了 -100），模型没学会在什么位置输出它',
+      '训练数据太少',
+      '推理时 max_new_tokens 设得太大',
+    ],
+    answer: 1,
+    explanation: '模型靠输出结束标记来停止生成。如果这个标记在训练中从未作为预测目标出现，模型就学不会在恰当位置产出它。这是 SFT 最经典的单点错误，症状极其明显。max_new_tokens 只是外部硬截断，治标不治本。',
+  },
+  {
+    q: '一段 3 轮对话，最高效的训练方式是？',
+    options: [
+      '拆成 3 个样本，每个样本只训最后一轮回答',
+      '整段作为 1 个样本，通过 loss mask 让三轮助手回答全部参与损失',
+      '只训最后一轮，前面的丢弃',
+      '每轮单独训练，且不保留历史',
+    ],
+    answer: 1,
+    explanation: '整段作为一个样本时，前缀只需计算一次，而三轮回答都能通过 mask 参与损失——效率是拆分做法的三倍。拆成 3 个样本意味着第 1 轮的内容被重复编码 3 次，浪费算力。只训最后一轮则丢掉了前两轮的监督信号。',
+  },
+  {
+    q: '为什么 SFT 必须做打包时的段遮罩，而预训练可以不做？',
+    options: [
+      'SFT 的序列更长',
+      '因为 SFT 数据只有几万条且会被看多遍，一次「串味」的相对影响远大于预训练的亿级文档规模',
+      '因为 SFT 用的是不同的注意力实现',
+      '因为预训练没有打包',
+    ],
+    answer: 1,
+    explanation: '规模决定了取舍：预训练有几亿篇文档，单次跨文档串味的影响被平均到可忽略，且 EOS 已经给了足够的边界信号；SFT 只有几万条数据、每条还会被看好几遍，同一处串味会被反复强化。序列长度和注意力实现都不是区别所在，预训练同样用打包。',
+  },
+]} />
+
+## 延伸阅读
+
+- [LIMA: Less Is More for Alignment (Zhou et al., 2023)](https://arxiv.org/abs/2305.11206)——1000 条精选数据的对齐实验与「表面对齐假说」。
+- [HuggingFace Chat Templates 文档](https://huggingface.co/docs/transformers/chat_templating)——模板的标准化写法。
+- 上篇 [5.2 SFT](/docs/post-training/sft)、[5.6 对齐的边界](/docs/post-training/limits)——原理与幻觉背景。
+- 下一节 [T6.2 SFT 训练配置](./02-sft-train.mdx)：数据好了，参数怎么填。

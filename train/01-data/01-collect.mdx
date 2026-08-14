@@ -1,0 +1,310 @@
+---
+sidebar_position: 1
+title: T1.1 语料采集与统一格式
+description: 语料从哪来、正文怎么抽、字段怎么设计、配比怎么定——一个之后两个月都不用返工的数据底座。
+---
+
+# T1.1 语料采集与统一格式
+
+上篇 [4.1 节](/docs/pretraining/data)讲了预训练数据的来源和重要性。这一节讲**具体怎么弄到手、怎么存**。
+
+这一节的技术含量看起来最低，返工代价却最高：字段少设一个，两个月后想按来源做消融时才发现追溯不回去，只能把 200GB 重跑一遍。**数据格式是本课第二个「一旦开始就改不动」的决定**（第一个是 [T0.1](../00-kickoff/01-blueprint.mdx) 说的词表和序列长度）。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 选数据源<br/>按配比目标列清单"] --> B["2. 下载与解包<br/>断点续传 + 校验"]
+    B --> C["3. 抽正文<br/>HTML/PDF → 纯文本"]
+    C --> D["4. 统一 schema<br/>写成 JSONL"]
+    D --> E["5. 分片落盘<br/>每片 200MB~1GB"]
+    E --> F["6. 出一份数据清单<br/>各源大小与 token 估算"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 定各来源占比目标与合规边界 | 配比表 |
+| 2 | 把原始文件拿到本地，可断点续传 | `data/raw/<source>/` |
+| 3 | 从 HTML / PDF / Markdown 里抽出可读正文 | 纯文本字符串 |
+| 4 | 每条记录统一成同一套字段 | `data/raw/*.jsonl` |
+| 5 | 切成便于并行处理的分片 | `part-00000.jsonl.zst` … |
+| 6 | 统计各源的文档数、字符数、估算 token 数 | `data/raw/MANIFEST.md` |
+
+## 🧭 方法论
+
+### 数据源怎么选：先定配比，再找数据
+
+**顺序不能反。** 常见的错误是「先把能下的都下了，再看配比」——结果就是有什么用什么，模型能力分布完全由数据可得性决定。
+
+正确顺序是先写下目标配比（<Term id="data-mixture">数据配比</Term>），再照单采购：
+
+| 类别 | 本课 base 档占比 | 为什么要它 | 典型来源 |
+| --- | --- | --- | --- |
+| 中文网页 | 35% | 中文的量和多样性主要靠它 | 公开中文网页语料集 |
+| 中文书籍/百科 | 15% | 长文、结构化知识、书面语 | 公开百科、公版书 |
+| 英文网页 | 25% | 英文语料质量高、技术内容密集，能反哺中文能力 | 公开英文网页语料集 |
+| 代码 | 15% | 显著提升推理与结构化输出能力 | 公开许可的代码集合 |
+| 数学 | 10% | 数学推理是小模型最薄弱的一环 | 公开数学文本与题解集合 |
+
+三条选源经验：
+
+1. **代码和数学的占比要比直觉高。** 它们只占 25%，但对推理能力的贡献远超这个比例——这是 2023 年之后被反复验证的现象。
+2. **英文不要砍到 0。** 即使目标是中文模型，掺入英文语料通常也能提升整体能力，因为高质量的技术、科学文本英文更多。
+3. **配比不是一成不变的。** 上篇 [4.2 节](/docs/pretraining/data-mix)讲的<Term id="annealing">退火</Term>——训练末段大幅提高优质数据比例——在 [T3.3](../03-pretrain-loop/03-lr-schedule.mdx) 会再遇到。
+
+:::caution 合规不是可选项
+公开可下载 ≠ 可用于训练。开工前必须确认：数据集的许可证是否允许训练用途、是否允许商用、是否要求署名。个人学习自用与对外发布模型的要求完全不同。**本课所有示例都假设你使用明确许可的公开数据集**；若涉及自有业务数据，还要额外处理 <Term id="pii">PII（个人可识别信息）</Term>——见 [T1.2](./02-clean.mdx)。
+:::
+
+### Schema 设计：宁可多存，不可少存
+
+<Term id="jsonl">JSONL</Term>（一行一个 JSON 对象）是语料落盘的事实标准：可流式读、可断点续处理、可用 `wc -l` 数条数、坏了一行不影响其它行。
+
+字段设计的唯一原则是：**任何你将来可能想「按它筛一遍」的东西，现在就存下来。**
+
+| 字段 | 类型 | 为什么必须有 |
+| --- | --- | --- |
+| `id` | string | 全局唯一。去重、排错、复现都要它 |
+| `text` | string | 正文本体 |
+| `source` | string | 来源标识（`zh_web` / `code` / …）。**做配比和消融的唯一抓手** |
+| `url` | string | 原始地址。出了问题能回去看 |
+| `lang` | string | 语言标记。T1.2 过滤要用 |
+| `n_chars` | int | 字符数。不用重新读文本就能统计 |
+| `meta` | object | 各源特有的信息（代码的语言、书的年份、网页的抓取时间） |
+
+后面的每一步（清洗、去重、分词）**只增加字段，不删除字段**：T1.2 加 `quality_score`，T1.3 加 `dup_cluster`。这样任何一步的判断都能事后复查。
+
+### 抽正文：别自己写 HTML 解析
+
+从网页里抽正文（去掉导航栏、广告、页脚）是个研究了二十年的问题，自己写正则一定会踩坑。用成熟工具，把精力留给后面的质量过滤。
+
+| 输入格式 | 推荐做法 | 注意 |
+| --- | --- | --- |
+| HTML / WARC | `trafilatura` 一类的正文抽取库 | 保留段落结构，丢弃导航与样板 |
+| PDF | 先判断是不是扫描件；文本型用解析库，扫描件要 OCR | **OCR 结果质量差异极大，务必抽样人工看** |
+| Markdown / 纯文本 | 直接用，只做规范化 | 注意统一换行符和全角半角 |
+| 代码仓库 | 按扩展名筛，跳过二进制与超长行 | 要过滤自动生成的文件（`*.min.js` 等） |
+
+## 💻 核心代码
+
+流程第 3~5 步的核心。先是统一 schema 的定义与写入器：
+
+```python
+# src/data/schema.py —— 全流程唯一的数据格式定义
+import hashlib, json
+from dataclasses import dataclass, field, asdict
+
+@dataclass
+class Doc:
+    id: str                      # 全局唯一，用内容哈希生成
+    text: str                    # 正文
+    source: str                  # zh_web / zh_book / en_web / code / math
+    url: str = ""
+    lang: str = ""
+    n_chars: int = 0
+    meta: dict = field(default_factory=dict)
+
+    @staticmethod
+    def make(text: str, source: str, url: str = "", lang: str = "", **meta) -> "Doc":
+        # 用「内容哈希」当 id：天然稳定，重跑流水线也不会变，
+        # 而且 T1.3 的精确去重可以直接拿它当键。
+        h = hashlib.sha256(text.encode("utf-8")).hexdigest()[:24]
+        return Doc(id=f"{source}-{h}", text=text, source=source,
+                   url=url, lang=lang, n_chars=len(text), meta=meta)
+
+    def to_line(self) -> str:
+        return json.dumps(asdict(self), ensure_ascii=False)   # 中文不转义，方便肉眼查
+```
+
+```python
+# src/data/writer.py —— 自动分片的 JSONL 写入器
+import io, zstandard as zstd   # 也可以用 gzip，zstd 解压快得多
+from pathlib import Path
+
+class ShardWriter:
+    """按目标大小自动切片。分片是为了后面能多进程并行处理。"""
+    def __init__(self, out_dir: str, prefix: str, target_mb: int = 512):
+        self.dir = Path(out_dir); self.dir.mkdir(parents=True, exist_ok=True)
+        self.prefix, self.target = prefix, target_mb * 2**20
+        self.idx, self.written, self.fh = 0, 0, None
+        self._open()
+
+    def _open(self):
+        path = self.dir / f"{self.prefix}-{self.idx:05d}.jsonl.zst"
+        self.raw = open(path, "wb")
+        self.fh = io.TextIOWrapper(zstd.ZstdCompressor(level=3).stream_writer(self.raw),
+                                   encoding="utf-8")
+        self.written = 0
+
+    def write(self, line: str):
+        self.fh.write(line + "\n")
+        self.written += len(line) + 1
+        if self.written >= self.target:      # 到量就换下一片
+            self.close(); self.idx += 1; self._open()
+
+    def close(self):
+        if self.fh: self.fh.close(); self.raw.close(); self.fh = None
+```
+
+然后是网页抽正文的采集脚本骨架：
+
+```python
+# scripts/collect_web.py —— 从 HTML 抽正文并落成统一格式
+import trafilatura
+from src.data.schema import Doc
+from src.data.writer import ShardWriter
+
+def extract(html: str) -> str | None:
+    """抽正文。抽不出来就返回 None——宁可丢掉，不要放脏数据进流水线。"""
+    return trafilatura.extract(
+        html,
+        include_comments=False,      # 评论区噪声大，丢
+        include_tables=True,         # 表格保留，是有价值的结构化信息
+        no_fallback=False,           # 主算法失败时允许降级策略
+        favor_precision=True,        # 宁缺毋滥：宁可少抽一点，不要把导航栏抽进来
+    )
+
+def run(html_iter, source: str, out_dir: str):
+    w = ShardWriter(out_dir, source)
+    kept = dropped = 0
+    for url, html in html_iter:
+        text = extract(html)
+        if not text or len(text) < 200:      # 200 字符以下基本是标题党/空页
+            dropped += 1
+            continue
+        w.write(Doc.make(text, source=source, url=url, lang="zh").to_line())
+        kept += 1
+    w.close()
+    print(f"{source}: 保留 {kept} 丢弃 {dropped}（丢弃率 {dropped/(kept+dropped):.1%}）")
+```
+
+最后是数据清单——**每次采集完都要出这张表**，它是后面所有配比决策的依据：
+
+```python
+# scripts/manifest.py —— 统计各源规模并估算 token 数
+import json, glob, collections, zstandard as zstd, io
+
+CHARS_PER_TOKEN = {"zh": 1.5, "en": 4.0, "code": 3.5}   # 经验值，T1.4 会实测
+
+def scan(pattern="data/raw/*.jsonl.zst"):
+    stat = collections.defaultdict(lambda: {"docs": 0, "chars": 0})
+    for path in glob.glob(pattern):
+        with open(path, "rb") as fh:
+            for line in io.TextIOWrapper(zstd.ZstdDecompressor().stream_reader(fh)):
+                d = json.loads(line)
+                s = stat[d["source"]]
+                s["docs"] += 1; s["chars"] += d["n_chars"]
+
+    print(f"{'source':10} {'docs':>12} {'chars':>16} {'est.tokens':>14}  占比")
+    total = sum(v["chars"] for v in stat.values())
+    for src, v in sorted(stat.items()):
+        cpt = CHARS_PER_TOKEN["zh" if src.startswith("zh") else
+                              "code" if src == "code" else "en"]
+        print(f"{src:10} {v['docs']:>12,} {v['chars']:>16,} "
+              f"{int(v['chars']/cpt):>14,}  {v['chars']/total:>5.1%}")
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值（2026 年） | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| 分片大小 | 每个 JSONL 分片多大 | 200MB ~ 1GB（压缩前） | 太小 → 文件数爆炸、元数据开销大；太大 → 并行度不够、失败重跑代价高 | 按并行处理的进程数定：**分片数 ≥ 进程数 × 4** |
+| 压缩格式 | 落盘编码 | `zstd level 3` | 提高等级 → 更小但压缩慢；`gzip` 兼容性好但解压慢 3~5 倍 | 存储紧张时提到 level 9 |
+| 最短文档长度 | 采集阶段的粗筛门槛 | 200 字符 | 调高 → 丢掉短问答类内容；调低 → 放进大量标题党空页 | 语料以短文本为主时（如对话）调低 |
+| `favor_precision` | 正文抽取的严格度 | `True` | `True` 少抽但干净；`False` 多抽但带导航栏 | 语料量极度不足时才考虑改 `False` |
+| 配比权重 | 各来源在最终语料中的占比 | 见上文表格 | 改配比直接改变模型的能力分布 | **训练前定死，中途改会让曲线无法解释** |
+| `CHARS_PER_TOKEN` | 字符转 token 的估算系数 | 中文 1.5 / 英文 4.0 / 代码 3.5 | 只影响估算，不影响实际 | T1.4 训完分词器后用实测值替换 |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale |
+| --- | --- | --- | --- |
+| 原始语料量 | 2~3 GB | ~200 GB | 数十 TB |
+| 目标 token | 1B | 30B | 1.5T+ |
+| 数据源数量 | 2~3 个（中文网页 + 代码足矣） | 5 个（见配比表） | 十几个 + 自建抓取 |
+| 分片数 | ~10 | ~400 | 数万 |
+| 采集耗时 | 1 小时 | 1~3 天（受网络限制） | 数周，需要专门的抓取集群 |
+| 存储需求 | ~5 GB | ~500 GB（原始+清洗+token 三份） | PB 级 |
+
+:::caution 常见坑
+- **现象**：清洗到一半想按来源统计保留率，发现 `source` 字段没存。**原因**：schema 设计时图省事。**怎么办**：**七个字段一个都不能省**，尤其是 `source` 和 `id`。补救成本是把 200GB 重跑一遍。
+- **现象**：`json.dumps` 出来的中文全是 `\uXXXX`，文件体积翻倍还没法肉眼查。**原因**：忘了 `ensure_ascii=False`。**怎么办**：加上它，同时确保读写都指定 `encoding="utf-8"`。
+- **现象**：PDF 抽出来的文本全是断行和乱码。**原因**：扫描版 PDF 需要 OCR，而 OCR 质量参差。**怎么办**：先抽样 50 篇人工看；OCR 语料要单独标 `source`，并在 T1.2 用更严的阈值过滤，必要时整源丢弃。
+- **现象**：磁盘满了。**原因**：原始、清洗后、token 化三份数据同时存在，加上未删的中间文件。**怎么办**：采集前按「原始 × 2.5」预留空间；每一步确认无误后及时清理上一步的中间产物（但**原始数据要留着**，后面改清洗策略要重跑）。
+- **现象**：不同源的文档 `id` 撞车。**原因**：用了自增序号或时间戳。**怎么办**：用「来源前缀 + 内容哈希」，天然唯一且可复现，还能顺手支持 T1.3 的精确去重。
+:::
+
+<DeepDive title="配比怎么定才不是拍脑袋，以及采集阶段的工程细节">
+
+**配比的三种定法**，成本递增：
+
+1. **抄开源模型。** 最省事：找一个目标接近的开源模型，看它的技术报告怎么配。缺点是多数报告只给大致比例，且他们的数据质量与你不同。
+2. **小规模消融。** 在 nano 档上训 3~5 个配比方案，各 1B token，比较留出集困惑度和几个下游任务。这是本课推荐的做法——**代价只有几十元，却能避免在 base 档上烧几千元训出一个偏科模型**（方法见 [T7.2](../07-eval/02-ablation.mdx)）。
+3. **在线自适应配比。** DoReMi（2023）一类方法用一个小的代理模型学出各域的最优权重。效果好但工程复杂，通常只有大规模项目才值得。
+
+**一个重要的非直觉现象：重复次数比占比更值得关注。** 如果某个源只有 1B token，你却想让它占 30B token 语料的 20%（即 6B token），那它要被重复看 6 遍。Muennighoff 等人（2023）的研究表明，重复 4 遍以内损失很小，超过约 4 遍收益迅速衰减，到十几遍时基本等于浪费算力。所以配比表应该配一列「重复次数」：
+
+$$
+\text{重复次数} = \frac{\text{目标 token 数} \times \text{占比}}{\text{该源实际 token 数}}
+$$
+
+**任何一源超过 4 就该警惕**：要么降低它的占比，要么去找更多同类数据。
+
+**采集阶段的四个工程细节：**
+
+- **断点续传**：把已完成的文件名写进一个 `done.txt`，重跑时跳过。200GB 的下载中断是常态，不做这个会反复从头来。
+- **并行度**：抽正文是 CPU 密集型任务，用 `multiprocessing` 按分片并行，进程数设为 CPU 核数的 0.8 倍左右（留出余量给 I/O）。
+- **校验**：下载后校验哈希；解析后随机抽 100 条人工肉眼看。**这一步没有替代品**——自动化指标看不出「正文里混进了整页导航栏」这种问题，而它会毒害整个训练。
+- **编码规范化**：统一 Unicode 规范化形式（如 NFKC）、统一换行符、把全角英文数字转半角。不做这一步，同一个词会因为编码不同被分成不同的 token，白白浪费词表空间。
+
+</DeepDive>
+
+:::tip 本节要点
+- **先定配比再找数据**，否则模型的能力分布由「什么好下载」决定。代码 + 数学建议占 20%~25%，对推理能力的贡献远超其比例。
+- Schema 七个字段一个都不能省，尤其 `source`（配比与消融的唯一抓手）和内容哈希 `id`（顺带支持精确去重）；后续步骤只增字段不删字段。
+- 分片大小按「分片数 ≥ 并行进程数 × 4」定，通常 200MB~1GB；用 zstd 而不是 gzip。
+- 配比表要配一列「重复次数」：某源重复超过约 4 遍收益就迅速衰减，这时应降低占比或补充同类数据。
+:::
+
+<Quiz questions={[
+  {
+    q: '你有 500M token 的高质量中文书籍语料，想让它在 30B token 的训练中占 15%。这个配置的问题是？',
+    options: [
+      '没问题，15% 是合理的书籍占比',
+      '需要重复 9 遍（30B×15%÷500M），远超「约 4 遍」的经验上限，收益会严重衰减；应降低占比或补充更多书籍语料',
+      '书籍语料不该超过 5%',
+      '问题在于 500M token 太少，应该完全不用',
+    ],
+    answer: 1,
+    explanation: '30B × 15% = 4.5B token，除以实际的 500M token，意味着这批数据要被重复看 9 遍。经验上重复 4 遍以内损失很小，超过之后收益迅速衰减。正确做法是把占比降到 5%~6%（约 3 遍），或者去补充更多书籍语料。数据少不等于不能用，只是不能强行拉高占比。',
+  },
+  {
+    q: '为什么文档 `id` 推荐用「来源前缀 + 内容 sha256」而不是自增序号？',
+    options: [
+      '哈希更短，节省存储',
+      '哈希由内容决定，重跑流水线时 id 不变（可复现），且相同内容天然同 id，可以直接用于精确去重',
+      '自增序号在多进程下会溢出',
+      '这只是风格偏好，两种都可以',
+    ],
+    answer: 1,
+    explanation: '内容哈希有两个实际好处：一是可复现——重跑采集流水线时同一篇文档的 id 不变，方便对照排错；二是相同内容自动同 id，T1.3 的精确去重可以直接拿它当键。自增序号在多进程/多次运行下都不稳定，也无法提供这两个性质。',
+  },
+  {
+    q: '正文抽取时设置 `favor_precision=True` 的含义和代价是？',
+    options: [
+      '提高抽取速度，代价是准确率下降',
+      '宁缺毋滥：宁可少抽一些内容，也不要把导航栏、广告等样板文本混进正文；代价是会丢掉一部分本可用的文本',
+      '强制使用高精度浮点数解析',
+      '开启后会保留 HTML 标签',
+    ],
+    answer: 1,
+    explanation: '这个开关在「召回」和「精确」之间取舍：开启后抽取更保守，减少把导航栏、页脚混入正文的概率，代价是有些边缘内容会被丢掉。预训练场景通常宁可丢一点也不要脏数据——因为样板文本会被模型大量重复学到。它与速度、浮点精度、HTML 标签都无关。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Scaling Data-Constrained Language Models (Muennighoff et al., 2023)](https://arxiv.org/abs/2305.16264)——数据重复多少遍开始不划算的量化研究。
+- [DoReMi (Xie et al., 2023)](https://arxiv.org/abs/2305.10429)——用小代理模型自动学出最优数据配比。
+- 上篇 [4.1 数据从哪来](/docs/pretraining/data)、[4.2 数据配比](/docs/pretraining/data-mix)——本节的原理背景。
+- 下一节 [T1.2 清洗与质量过滤](./02-clean.mdx)：200GB 里有一大半该扔掉，问题是扔哪一半。

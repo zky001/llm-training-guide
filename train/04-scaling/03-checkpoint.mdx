@@ -1,0 +1,340 @@
+---
+sidebar_position: 3
+title: T4.3 断点续训与确定性
+description: checkpoint 该存什么、多久存一次、怎么验证 resume 之后曲线真的接得上。
+---
+
+# T4.3 断点续训与确定性
+
+训练跑到第 40 小时，机器挂了。
+
+这时候你手上的 checkpoint 决定了损失是「20 分钟」还是「40 小时」。而更隐蔽的问题是：**很多人以为自己在做断点续训，实际上恢复出来的训练和原来不是同一回事**——曲线接不上、数据重复看、学习率跳变，最后模型效果莫名其妙地差。
+
+这一节讲清楚 checkpoint 该存什么，以及怎么验证它真的对。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 列清单<br/>五样东西都要存"] --> B["2. 选格式<br/>safetensors / 分布式 ckpt"]
+    B --> C["3. 定策略<br/>间隔 + 保留数 + 异步"]
+    C --> D["4. 原子写入<br/>先写临时再改名"]
+    D --> E["5. 恢复<br/>五样全部还原"]
+    E --> F["6. 验证<br/>resume 前后各跑 20 步对比"]
+    F --> G{"loss 接得上？"}
+    G -->|否| H["查哪一样没恢复"]
+    G -->|是| I["✅ 可以放心跑长训练"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 明确要保存的五样状态 | 一份清单 |
+| 2 | 选存储格式（单卡 vs 分布式） | 格式决定 |
+| 3 | 定间隔、保留策略、是否异步 | 存档策略 |
+| 4 | 保证写到一半崩了不会留坏文件 | 原子保存 |
+| 5 | 完整恢复所有状态 | resume 函数 |
+| 6 | 对比验证 | 一致性报告 |
+
+## 🧭 方法论
+
+### 必须保存的五样东西
+
+| 要存的东西 | 不存会怎样 | 大小（0.5B 模型） |
+| --- | --- | --- |
+| ① 模型权重 | 白训 | 1.0 GB（bf16） |
+| ② 优化器状态 | **loss 会跳一下再慢慢恢复**——Adam 的动量和二阶矩全丢了 | 6.1 GB（fp32 主权重 + m + v） |
+| ③ 学习率调度器状态（当前 step） | 学习率从头开始，曲线形状全乱 | 几十字节 |
+| ④ 数据加载器状态 | **模型重看已学过的数据，loss 假性下降**（[T3.1](../03-pretrain-loop/01-dataloader.mdx) 讲过） | 几百字节 |
+| ⑤ 随机数生成器状态 | dropout / 数据打乱不一致，严格说不可复现 | 几 KB |
+
+**②③④ 是最常被漏掉的**，而且症状都不明显——训练还是能跑，只是效果悄悄变差。
+
+### 存多久一次：按「能接受损失多少小时」定
+
+```
+save_interval（步） = 可接受损失的小时数 × 3600 / 每步秒数
+```
+
+判断规则：
+
+| 场景 | 建议间隔 | 理由 |
+| --- | --- | --- |
+| 单卡 nano | 每 2000 步（约 20 分钟） | 崩了损失小 |
+| 单机 8 卡 | 每 2000 步（约 30 分钟） | 平衡磁盘和风险 |
+| 多机大规模 | **每 500 步或每 30 分钟** | 机器越多故障率越高；且一次崩溃损失巨大 |
+
+**机器数量与故障率的关系是超线性的**——1000 张卡的集群，单卡年故障率 2% 就意味着平均每几小时就有一次故障。所以大规模训练存得比直觉更密。
+
+### 保留策略：别把磁盘塞爆
+
+0.5B 模型一个完整 checkpoint 是 7 GB，存 100 个就是 700 GB。策略：
+
+- **滚动保留最近 N 个**（N = 3~5），用于崩溃恢复。
+- **另外永久保留里程碑**（每 10% 训练进度一个），用于事后分析、退火实验（[T3.3](../03-pretrain-loop/03-lr-schedule.mdx) 的 WSD）、和 [T7.2](../07-eval/02-ablation.mdx) 的消融对照。
+- **只存权重的「轻量版」**（不含优化器状态）可以多留一些，体积只有 1/7。
+
+### 原子写入：写到一半崩了怎么办
+
+如果保存过程中断电，会留下一个**看起来存在但实际损坏**的 checkpoint。恢复时才发现，那就真的白训了。
+
+标准做法：**先写到临时目录，写完再原子重命名**。文件系统的 `rename` 是原子操作，要么完全成功要么完全没发生。
+
+## 💻 核心代码
+
+### 保存：五样齐全 + 原子写入
+
+```python
+# src/checkpoint.py —— 完整的保存与恢复
+import json, os, shutil, torch
+from pathlib import Path
+from safetensors.torch import save_file, load_file
+
+def save_checkpoint(ckpt_dir, step, model, optimizer, loader, cfg,
+                    rank=0, keep_last=3):
+    """五样状态全存。★ 先写临时目录再原子改名，防止中断留下坏 checkpoint。"""
+    if rank != 0:
+        return                                   # 单卡/DDP 场景只由 rank 0 存
+    final = Path(ckpt_dir) / f"step_{step:08d}"
+    tmp = Path(ckpt_dir) / f".tmp_step_{step:08d}"
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    # ① 模型权重：用 safetensors（加载不执行代码、支持零拷贝）
+    sd = model.module.state_dict() if hasattr(model, "module") else model.state_dict()
+    save_file({k: v.contiguous() for k, v in sd.items()}, tmp / "model.safetensors")
+
+    # ②③④⑤ 其余状态：优化器状态是张量，用 torch.save
+    torch.save({
+        "optimizer": optimizer.state_dict(),                    # ② 动量与二阶矩
+        "step": step,                                           # ③ 调度器只需要 step
+        "loader": loader.state_dict(),                          # ④ 数据采样位置
+        "rng": {                                                # ⑤ 随机状态
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all(),
+        },
+    }, tmp / "train_state.pt")
+
+    # 配置随 checkpoint 一起存——半年后你不会记得当时用的什么参数
+    json.dump(cfg, open(tmp / "config.json", "w"), ensure_ascii=False, indent=2)
+
+    os.replace(tmp, final)                        # ★ 原子操作：要么成功要么当没发生
+    _prune(ckpt_dir, keep_last)
+    print(f"✅ 已保存 {final}")
+
+
+def _prune(ckpt_dir, keep_last):
+    """滚动删除旧 checkpoint，但保留里程碑（目录名带 _keep 后缀的）"""
+    dirs = sorted(d for d in Path(ckpt_dir).glob("step_*") if d.is_dir()
+                  and not d.name.endswith("_keep"))
+    for d in dirs[:-keep_last]:
+        shutil.rmtree(d)
+```
+
+### 恢复：五样全还原
+
+```python
+def load_checkpoint(ckpt_path, model, optimizer, loader, device="cuda"):
+    """恢复全部五样状态。任何一样漏了都会让曲线接不上。"""
+    p = Path(ckpt_path)
+
+    # ① 权重
+    sd = load_file(p / "model.safetensors", device=device)
+    target = model.module if hasattr(model, "module") else model
+    missing, unexpected = target.load_state_dict(sd, strict=True)
+
+    state = torch.load(p / "train_state.pt", map_location=device, weights_only=False)
+    optimizer.load_state_dict(state["optimizer"])       # ②
+    step = state["step"]                                 # ③ 调度器由 step 推出
+    loader.load_state_dict(state["loader"])              # ④
+    torch.set_rng_state(state["rng"]["torch"].cpu())     # ⑤
+    torch.cuda.set_rng_state_all([s.cpu() for s in state["rng"]["cuda"]])
+
+    print(f"✅ 从 {p} 恢复，继续第 {step + 1} 步")
+    return step
+
+
+def find_latest(ckpt_dir):
+    """自动找最新的 checkpoint——训练脚本应该默认这么做，
+       这样崩溃后重跑同一条命令就能接上。"""
+    dirs = sorted(Path(ckpt_dir).glob("step_*"))
+    return dirs[-1] if dirs else None
+```
+
+### FSDP 场景：权重是分片的
+
+```python
+# src/checkpoint_dist.py —— 分布式 checkpoint
+import torch.distributed.checkpoint as dcp
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp import StateDictType, FullStateDictConfig
+
+def save_fsdp_full(model, path, rank):
+    """方式 A：汇总成完整权重（方便导出，但 rank 0 要能装下整个模型）"""
+    cfg = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+    with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, cfg):
+        sd = model.state_dict()
+    if rank == 0:
+        save_file(sd, path)
+
+def save_fsdp_sharded(model, optimizer, path):
+    """方式 B：分片保存（大模型必须用这个，rank 0 装不下完整模型）。
+       ★ 分片 checkpoint 的分片数与训练时的卡数绑定，
+         换卡数恢复时需要用 dcp 的重分片功能。"""
+    dcp.save({"model": model.state_dict(), "optim": optimizer.state_dict()},
+             checkpoint_id=path)
+```
+
+### 验证：resume 前后必须对得上
+
+**这是本节最重要的代码**——没有它，你永远不知道自己的断点续训是不是假的：
+
+```python
+# scripts/verify_resume.py —— 断点续训一致性验证
+def verify_resume(train_fn, cfg, ckpt_dir):
+    """做法：
+       A) 连续训 40 步，记录每步 loss
+       B) 训 20 步存档 → 新进程加载 → 再训 20 步
+       两条曲线的后 20 步应该几乎一致（浮点误差内）"""
+    losses_a = train_fn(cfg, steps=40, resume=None, record=True)
+
+    train_fn(cfg, steps=20, resume=None, save_at=20, ckpt_dir=ckpt_dir)
+    losses_b = train_fn(cfg, steps=20, resume=f"{ckpt_dir}/step_00000020", record=True)
+
+    print(f"{'step':>6} {'连续训':>10} {'续训':>10} {'相对差':>10}")
+    bad = 0
+    for i, (a, b) in enumerate(zip(losses_a[20:], losses_b), start=21):
+        rel = abs(a - b) / a
+        flag = "❌" if rel > 0.01 else ""
+        if rel > 0.01: bad += 1
+        print(f"{i:>6} {a:>10.5f} {b:>10.5f} {rel:>9.3%} {flag}")
+
+    if bad:
+        print("\n排查顺序：")
+        print("  第 1 步就差很多 → 优化器状态没恢复")
+        print("  loss 明显偏低   → 数据加载器状态没恢复（在重看旧数据）")
+        print("  曲线形状不对    → 学习率调度的 step 没恢复")
+        print("  只有微小偏差    → 正常，浮点求和顺序导致")
+    else:
+        print("\n✅ 断点续训验证通过")
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `save_interval` | 存档间隔（步） | 单机 2000；多机 500 | 调大 → 崩溃损失大；调小 → 磁盘和时间开销 | 按「能接受损失多少小时」算 |
+| `keep_last` | 滚动保留几个 | 3 ~ 5 | 太少 → 发现问题时想回滚已经没了 | 磁盘紧张时降到 2 |
+| 里程碑间隔 | 永久保留的间隔 | 每 10% 进度 | 用于事后分析和消融 | 想做 WSD 分叉时加密 |
+| 异步保存 | 是否后台写盘 | 大模型 `True` | 同步保存会阻塞训练几十秒 | checkpoint 超过 50 GB 时 |
+| 权重格式 | 存储格式 | **`safetensors`** | pickle 格式加载时会执行代码，有安全风险 | 总用 safetensors |
+| 分布式格式 | FSDP 下的保存方式 | 小模型 FULL；大模型 SHARDED | FULL 需要 rank 0 装下整个模型 | 模型超单卡显存时必须 SHARDED |
+| `weights_only` | `torch.load` 的安全开关 | 加载他人 checkpoint 时 `True` | `False` 会执行 pickle 里的任意代码 | 加载不可信来源时必须 True |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale（70B 参考） |
+| --- | --- | --- | --- |
+| checkpoint 大小 | 0.7 GB | 7 GB | 1.1 TB |
+| `save_interval` | 2000 步（~20 分钟） | 2000 步（~30 分钟） | 500 步（~20 分钟） |
+| `keep_last` | 3 | 3 | 2（体积太大） |
+| 里程碑 | 每 10% | 每 10% | 每 5% |
+| 保存方式 | 同步 | 同步（约 20 秒） | **异步 + 分片** |
+| 存储位置 | 本地盘 | 本地盘 + 定期同步到对象存储 | 并行文件系统 |
+| 磁盘预算 | 5 GB | 100 GB | 20 TB |
+
+:::caution 常见坑
+- **现象**：resume 之后 loss 明显比之前低。**原因**：数据加载器状态没恢复，模型在重看已学过的数据。**怎么办**：保存并恢复采样器的随机状态（[T3.1](../03-pretrain-loop/01-dataloader.mdx) 的 `state_dict`）。**这是最常见也最有欺骗性的 bug**——曲线看起来更好，实际是在退步。
+- **现象**：resume 之后 loss 跳高一截，要几百步才恢复。**原因**：优化器状态没恢复，Adam 的动量和二阶矩从零开始。**怎么办**：必须保存 `optimizer.state_dict()`——它比模型权重还大（12 vs 2 字节/参数），有些人为了省磁盘故意不存，代价就是这个。
+- **现象**：加载 checkpoint 报 `size mismatch`。**原因**：模型配置变了（层数、维度、词表）。**怎么办**：把 `config.json` 和 checkpoint 存在一起，加载时先核对配置。
+- **现象**：保存过程中断电，重启后加载报错。**原因**：留下了不完整的 checkpoint。**怎么办**：用「临时目录 + 原子 rename」；恢复时如果最新的坏了，自动退回上一个。
+- **现象**：FSDP 训练保存时 OOM。**原因**：`FULL_STATE_DICT` 要把整个模型汇总到 rank 0。**怎么办**：加 `offload_to_cpu=True`；大模型直接用分片保存。
+- **现象**：换了卡数之后分片 checkpoint 加载不了。**原因**：分片数与训练时的卡数绑定。**怎么办**：用 `torch.distributed.checkpoint` 的重分片功能，或者先转成 FULL 格式再重新分片。**换卡数续训前一定要先验证能加载。**
+- **现象**：磁盘被 checkpoint 塞满，训练崩了。**原因**：没有清理策略。**怎么办**：`keep_last` 是必须的；同时监控磁盘用量，别等到满了才发现。
+:::
+
+<DeepDive title="为什么优化器状态比权重还重要，以及异步保存的实现">
+
+**优化器状态的分量。** AdamW 为每个参数维护三样 fp32 数据：主权重、一阶矩 $m$、二阶矩 $v$，共 12 字节/参数，是 bf16 权重（2 字节）的 6 倍。
+
+丢掉它的后果不只是「重新预热」这么简单：
+
+- **二阶矩 $v$ 丢失** → 有效步长 $\eta/\sqrt{v}$ 在最初几步会异常大（$v$ 从 0 开始，偏差修正也帮不上太多），相当于一次学习率尖峰，可能直接破坏已经训好的表示。
+- **一阶矩 $m$ 丢失** → 动量归零，方向估计从头累积，前几十步的更新方向噪声大。
+
+实测上，丢失优化器状态后 loss 通常会跳高 0.1~0.3，需要几百到几千步才恢复到原水平——**在长训练里这是实打实的算力浪费**。
+
+**一个折中方案：只在恢复时做短 warmup。** 如果确实不想存优化器状态（比如磁盘极度紧张），恢复时加一个 100~500 步的短 warmup 能显著缓解跳变。但这只是缓解，不是等价。
+
+**异步保存怎么做。** 大模型的 checkpoint 有 TB 级，同步写盘会阻塞训练几分钟。标准做法分两步：
+
+1. **快照到 CPU 内存**（几秒，因为是显存到内存的拷贝，走 PCIe 但量可控）；
+2. **后台线程写盘**（几分钟，与训练并行）。
+
+关键约束是：快照期间不能有参数更新，所以要在 `optimizer.step()` 之后、下一步前向之前做。PyTorch 2.x 的 `torch.distributed.checkpoint` 提供了 `async_save` 接口。
+
+要注意的坑：如果两次保存间隔小于写盘时间，后台线程会堆积，最终吃光内存。实现里要加一个「上一次还没写完就跳过这次」的保护。
+
+**关于 `weights_only=True`。** `torch.load` 默认会执行 pickle 反序列化，而 pickle 可以执行任意代码——加载来路不明的 checkpoint 等于运行别人的脚本。PyTorch 2.6 起 `weights_only` 默认为 `True`。
+
+本节代码里保存优化器状态用了 `weights_only=False`（因为优化器状态含有非张量对象），这是安全的**因为文件是你自己写的**。加载外部 checkpoint 时必须用 safetensors 或 `weights_only=True`。
+
+**确定性的现实边界。** 即使五样状态全部恢复，多卡训练也不保证逐位一致（[T0.2](../00-kickoff/02-toolchain.mdx) 讲过：all-reduce 的求和顺序不定）。验证标准应该是**相对误差小于 1%**，而不是完全相等。如果你看到 0.1% 量级的差异，那是正常的浮点行为；如果看到 5% 以上，那一定是有状态没恢复。
+
+**里程碑 checkpoint 的隐藏价值。** 除了崩溃恢复，永久保留的里程碑还有三个用途：
+
+1. **事后归因**——训练完发现某个能力退化了，可以逐个 checkpoint 测试，定位是哪个阶段出的问题。
+2. **WSD 分叉**（[T3.3](../03-pretrain-loop/03-lr-schedule.mdx)）——从恒定段的任意点拉出来退火，得到不同数据配比的多个模型。
+3. **模型汤（model soup）**——把训练末期的多个 checkpoint 权重平均，有时能白赚一点效果提升。
+
+这些都要求你**在训练时就存下来**，事后没法补。
+
+</DeepDive>
+
+:::tip 本节要点
+- checkpoint 必须存**五样**：权重、优化器状态、当前 step、数据加载器状态、RNG 状态。后三样最常被漏，症状还都很隐蔽。
+- **resume 后 loss 变低是危险信号**，不是好事——它意味着数据加载器状态没恢复，模型在重看旧数据。
+- 用「临时目录 + 原子 rename」保存，用 safetensors 存权重；`keep_last` 滚动清理 + 里程碑永久保留。
+- **必须跑一次 `verify_resume`**：连续训 40 步 vs 训 20 步存档再续训 20 步，后 20 步的相对差应小于 1%。
+:::
+
+<Quiz questions={[
+  {
+    q: '断点续训之后 loss 比中断前明显更低。这说明？',
+    options: [
+      '恢复成功，模型继续在进步',
+      '危险信号——多半是数据加载器状态没恢复，模型在重看已经学过的数据，loss 是「假性下降」',
+      '优化器状态没恢复',
+      '学习率调度出错了',
+    ],
+    answer: 1,
+    explanation: '模型对见过的数据 loss 天然更低。数据采样器的随机状态丢失后会从头采样，重新看到训练早期的片段，于是曲线出现假性下降——看起来更好，实际是浪费算力重复学习。优化器状态丢失的症状恰恰相反（loss 会跳高），学习率状态丢失表现为曲线形状不对。',
+  },
+  {
+    q: '为什么优化器状态必须保存，即使它比模型权重大 6 倍？',
+    options: [
+      '因为 PyTorch 要求必须保存',
+      '因为二阶矩 v 丢失后，最初几步的有效步长 lr/sqrt(v) 会异常大，相当于一次学习率尖峰，可能破坏已训好的表示；实测 loss 会跳高 0.1~0.3 并需要几百到几千步恢复',
+      '因为不保存会导致加载报错',
+      '因为它包含了模型权重的备份',
+    ],
+    answer: 1,
+    explanation: 'Adam 的自适应步长依赖二阶矩的历史估计。从零开始时 v 很小，除法放大了步长，等效于一次尖峰。加上动量归零导致方向噪声大，恢复代价可观。如果磁盘实在紧张，恢复时加 100~500 步短 warmup 能缓解，但不等价。它确实含有 fp32 主权重，但那不是保存它的主要理由。',
+  },
+  {
+    q: '大规模训练（数百卡）为什么要比单机训练存得更密（如每 500 步而不是每 2000 步）？',
+    options: [
+      '因为大模型收敛更快',
+      '因为卡越多故障率越高（超线性），且一次崩溃损失的卡时巨大——1000 卡集群即使单卡年故障率只有 2%，平均每几小时也会遇到一次故障',
+      '因为分布式 checkpoint 写得更快',
+      '因为大规模训练的 loss 波动更大',
+    ],
+    answer: 1,
+    explanation: '故障概率随卡数增长，而每次故障损失的算力是「卡数 × 回退时间」，两者相乘让大规模训练的期望损失急剧上升。所以尽管 TB 级 checkpoint 写起来更慢（需要异步保存），间隔反而要更密。这是分布式训练的基本经济学。',
+  },
+]} />
+
+## 延伸阅读
+
+- [safetensors 文档](https://huggingface.co/docs/safetensors)——为什么它取代了 pickle。
+- [PyTorch Distributed Checkpoint](https://pytorch.org/docs/stable/distributed.checkpoint.html)——分片保存与重分片的官方 API。
+- 上篇 [4.6 训练稳定性](/docs/pretraining/stability)——大规模训练的故障处置背景。
+- 下一节 [T4.4 训练监控与事故处置](./04-monitoring.mdx)：曲线开始不对劲时，从哪查起。

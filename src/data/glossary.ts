@@ -246,4 +246,72 @@ export const GLOSSARY: GlossaryEntry[] = [
   {id: 'lethal-trifecta', zh: '致命三角', en: 'Lethal Trifecta', def: '私有数据 + 不可信内容 + 对外发送通道——三者凑齐，注入攻击就能偷走数据；拆掉任何一角攻击即不成立。', chapter: 'A8'},
   {id: 'human-in-the-loop', zh: '人在环中', en: 'Human-in-the-Loop', def: '高风险动作执行前停下来请人确认——把人设计成流程里的一个正式节点。', chapter: 'A8'},
   {id: 'agentic-rl', zh: '智能体强化学习', en: 'Agentic RL', def: '不再只训练「回答」，而是把整条多步任务轨迹（含工具调用）端到端地用强化学习优化。', chapter: 'A8'},
+
+  // ---- 实战篇 T0 ----
+  {id: 'training-recipe', zh: '训练配方', en: 'Training Recipe', def: '一次训练用到的全部超参、数据配比与流程步骤的完整记录——别人照着它能把你的结果重跑一遍。', chapter: 'T0'},
+  {id: 'vram-budget', zh: '显存预算', en: 'VRAM Budget', def: '把一次训练要占的显存拆成权重、梯度、优化器状态、激活值四笔账逐项估算，开工前就知道装不装得下。', chapter: 'T0'},
+  {id: 'compute-budget', zh: '算力预算', en: 'Compute Budget', def: '整次训练需要的浮点运算总量（常用 6ND 估算），除以卡的有效算力就得到「要跑多久」。', chapter: 'T0'},
+  {id: 'seed', zh: '随机种子', en: 'Random Seed', def: '决定初始化、数据打乱、dropout 等随机行为的起点数字；固定它才能让两次实验可比。', chapter: 'T0'},
+
+  // ---- 实战篇 T1 ----
+  {id: 'jsonl', zh: 'JSONL', en: 'JSON Lines', def: '一行一个 JSON 对象的文本格式；可流式读取、可断点续处理，是语料落盘的事实标准。', chapter: 'T1'},
+  {id: 'quality-filter', zh: '质量过滤', en: 'Quality Filtering', def: '用启发式规则和分类器把导航栏、乱码、机翻等低质文本筛掉——预训练数据清洗中丢弃量最大的一步。', chapter: 'T1'},
+  {id: 'exact-dedup', zh: '精确去重', en: 'Exact Deduplication', def: '按内容哈希删掉一字不差的重复文档，或删掉反复出现的长子串；便宜、无损、必做。', chapter: 'T1'},
+  {id: 'minhash', zh: 'MinHash 去重', en: 'MinHash / LSH Deduplication', def: '用一小把哈希值给文档做「指纹」，快速找出改了几个字的近似重复——亿级语料去重的标准做法。', chapter: 'T1'},
+  {id: 'pii', zh: '个人可识别信息', en: 'PII', def: '手机号、身份证、邮箱、家庭住址等能定位到具体个人的信息，入库前应当脱敏或删除。', chapter: 'T1'},
+  {id: 'compression-ratio', zh: '分词压缩率', en: 'Compression Ratio', def: '平均每个 token 能装下多少字符；压缩率越高，同样的算力能读进越多文本，是评价分词器的第一指标。', chapter: 'T1'},
+
+  // ---- 实战篇 T2 ----
+  {id: 'rmsnorm', zh: 'RMSNorm', en: 'Root Mean Square Normalization', def: 'LayerNorm 的简化版：只按均方根缩放、不减均值也不加偏置，效果相当但更快更省。', chapter: 'T2'},
+  {id: 'swiglu', zh: 'SwiGLU', en: 'SwiGLU', def: '带门控的前馈层激活：一路算内容、一路算「开关」，两者相乘；比 ReLU 效果好，代价是多一个矩阵。', chapter: 'T2'},
+  {id: 'rope', zh: '旋转位置编码', en: 'Rotary Position Embedding (RoPE)', def: '把位置信息编码成对 Q、K 向量的旋转角度，让注意力天然只看「相对距离」，也是长上下文扩展的抓手。', chapter: 'T2'},
+  {id: 'gqa', zh: '分组查询注意力', en: 'Grouped-Query Attention (GQA)', def: '多个查询头共用一组 K/V 头，把推理时的 KV 缓存砍掉几倍，几乎不掉效果——2026 年的默认配置。', chapter: 'T2'},
+  {id: 'weight-tying', zh: '权重绑定', en: 'Weight Tying', def: '让输入词嵌入和输出预测层共用同一张权重表，省下一大块参数，小模型上尤其划算。', chapter: 'T2'},
+  {id: 'init-std', zh: '初始化标准差', en: 'Initialization Std', def: '权重随机初始化时的分布宽度（常见 0.02）；配合按层数缩放残差分支，决定深层网络训得稳不稳。', chapter: 'T2'},
+
+  // ---- 实战篇 T3 ----
+  {id: 'memmap', zh: '内存映射', en: 'Memory Mapping (memmap)', def: '把磁盘上的大文件当数组直接按下标读取，不必整个装进内存——训练数据加载的标准姿势。', chapter: 'T3'},
+  {id: 'gradient-accumulation', zh: '梯度累积', en: 'Gradient Accumulation', def: '连算好几个小批的梯度攒在一起再更新一次参数，用时间换显存，等效于一个大批。', chapter: 'T3'},
+  {id: 'global-batch-size', zh: '全局批大小', en: 'Global Batch Size', def: '一次参数更新真正吃进的 token 总数 = 微批 × 梯度累积 × 卡数 × 序列长；调学习率时该盯的是它。', chapter: 'T3'},
+  {id: 'critical-batch-size', zh: '临界批大小', en: 'Critical Batch Size', def: '批大小再往上加，收敛就不再变快的那个拐点；超过它等于白烧算力。', chapter: 'T3'},
+  {id: 'warmup', zh: '学习率预热', en: 'Warmup', def: '训练最初几百到几千步把学习率从接近 0 线性拉到峰值，避免刚开始的大步更新把模型带崩。', chapter: 'T3'},
+  {id: 'cosine-schedule', zh: '余弦退火调度', en: 'Cosine Schedule', def: '预热之后让学习率沿余弦曲线平滑降到峰值的十分之一左右，是预训练最常用的学习率曲线。', chapter: 'T3'},
+  {id: 'adamw', zh: 'AdamW', en: 'AdamW', def: '大模型训练的默认优化器：Adam 的自适应步长 + 与梯度解耦的权重衰减。', chapter: 'T3'},
+  {id: 'weight-decay', zh: '权重衰减', en: 'Weight Decay', def: '每步把参数轻微往 0 拉一点的正则手段；归一化层和偏置通常要排除在外。', chapter: 'T3'},
+  {id: 'bf16', zh: 'bf16', en: 'bfloat16', def: '16 位浮点格式，指数位和 fp32 一样宽、精度更低；不会溢出，是 2026 年大模型训练的默认精度。', chapter: 'T3'},
+  {id: 'activation-checkpointing', zh: '激活重计算', en: 'Activation Checkpointing', def: '前向时只留少量中间结果，反向时按需重算——典型能省一半以上显存，代价是多约三成计算。', chapter: 'T3'},
+
+  // ---- 实战篇 T4 ----
+  {id: 'ddp', zh: '分布式数据并行', en: 'Distributed Data Parallel (DDP)', def: 'PyTorch 的标准多卡方案：每张卡一份完整模型各吃不同数据，反向时自动把梯度求平均。', chapter: 'T4'},
+  {id: 'fsdp', zh: '完全分片数据并行', en: 'Fully Sharded Data Parallel (FSDP)', def: 'PyTorch 原生的 ZeRO：把参数、梯度、优化器状态都切片存在各卡上，用到某层时临时拼回来。', chapter: 'T4'},
+  {id: 'micro-batch', zh: '微批', en: 'Micro-batch', def: '一次前向反向真正送进 GPU 的那一小撮样本；它决定显存峰值，全局批大小则由它乘出来。', chapter: 'T4'},
+  {id: 'sequence-parallelism', zh: '序列并行', en: 'Sequence Parallelism (SP)', def: '把一条长序列按位置切给多张卡，专治长上下文训练时激活值撑爆显存的问题。', chapter: 'T4'},
+  {id: 'pipeline-bubble', zh: '流水线气泡', en: 'Pipeline Bubble', def: '流水线并行里各段互相等待造成的空转时间；靠切更多微批把它摊薄。', chapter: 'T4'},
+  {id: 'nccl', zh: 'NCCL', en: 'NVIDIA Collective Communications Library', def: '英伟达的多卡通信库，负责 all-reduce 等集合操作；多机训练的绝大多数玄学报错都出在它这里。', chapter: 'T4'},
+
+  // ---- 实战篇 T5 ----
+  {id: 'continued-pretraining', zh: '继续预训练', en: 'Continued Pre-training (CPT)', def: '拿一个现成基座、用自己的领域语料接着做下一词预测；比从零训便宜两三个数量级。', chapter: 'T5'},
+  {id: 'replay-data', zh: '回放数据', en: 'Replay Data', def: '继续预训练时掺回去的一部分通用语料，用来把模型「拽住」，防止它学会新领域却忘了原有能力。', chapter: 'T5'},
+  {id: 'rope-scaling', zh: 'RoPE 缩放', en: 'RoPE Scaling', def: '通过改动旋转位置编码的频率，让只训过短序列的模型也能处理更长的上下文。', chapter: 'T5'},
+  {id: 'yarn', zh: 'YaRN', en: 'YaRN', def: '一种分频段的 RoPE 缩放方案：高频段几乎不动、低频段大幅拉伸，用极少量长文本续训就能把窗口撑大好几倍。', chapter: 'T5'},
+
+  // ---- 实战篇 T6 ----
+  {id: 'chat-template', zh: '对话模板', en: 'Chat Template', def: '把「系统提示 / 用户 / 助手」这些角色拼成一串 token 的固定格式；训练和推理必须用同一套，否则模型会答非所问。', chapter: 'T6'},
+  {id: 'loss-mask', zh: '损失掩码', en: 'Loss Mask', def: '标记哪些 token 参与算损失的开关；SFT 里只对助手回答算损失，问题部分不算。', chapter: 'T6'},
+  {id: 'bradley-terry', zh: 'Bradley-Terry 模型', en: 'Bradley-Terry Model', def: '把「A 比 B 好」这类两两比较换算成各自分数的经典统计模型，是奖励模型训练目标的来源。', chapter: 'T6'},
+  {id: 'nf4', zh: 'NF4 量化', en: '4-bit NormalFloat (NF4)', def: 'QLoRA 用的 4 位数据类型：按正态分布切分刻度，比均匀量化更贴合权重的真实分布。', chapter: 'T6'},
+  {id: 'reference-model', zh: '参考模型', en: 'Reference Model', def: 'DPO / PPO 里冻结不动的那份初始模型，用来度量「现在的模型跑偏了多远」。', chapter: 'T6'},
+  {id: 'rollout', zh: '采样轨迹', en: 'Rollout', def: '强化学习阶段让当前模型对一批问题现场生成的答案；它们是这一步训练的原料，也是最耗时的一环。', chapter: 'T6'},
+
+  // ---- 实战篇 T7 ----
+  {id: 'held-out-loss', zh: '留出集损失', en: 'Held-out Loss', def: '在训练中从未见过的一小撮数据上算的损失；它比训练损失更能说明模型是不是真的在变好。', chapter: 'T7'},
+  {id: 'ablation', zh: '消融实验', en: 'Ablation Study', def: '一次只改一个变量、其余全部固定，用来判断某个改动到底有没有用的对照实验。', chapter: 'T7'},
+  {id: 'seed-variance', zh: '种子方差', en: 'Seed Variance', def: '只换随机种子、其它完全不变时分数的波动范围；比它小的差异一律不能算作「提升」。', chapter: 'T7'},
+  {id: 'eval-harness', zh: '评测框架', en: 'Evaluation Harness', def: '统一负责加载题目、拼提示词、跑模型、算分的工具；换框架会让同一个模型的分数变化好几个点。', chapter: 'T7'},
+
+  // ---- 实战篇 T8 ----
+  {id: 'safetensors', zh: 'safetensors', en: 'safetensors', def: '存模型权重的安全格式：加载时不执行任何代码、支持零拷贝，已取代 pickle 成为默认选择。', chapter: 'T8'},
+  {id: 'merge-adapter', zh: '适配器合并', en: 'Adapter Merging', def: '把训好的 LoRA 便利贴按公式加回底座权重，得到一个结构与原模型完全相同、推理零额外开销的新模型。', chapter: 'T8'},
+  {id: 'awq', zh: 'AWQ', en: 'Activation-aware Weight Quantization', def: '量化前先看哪些权重通道对激活影响大、给它们更多精度的 4 位量化方法，是部署侧的常用选择。', chapter: 'T8'},
+  {id: 'gguf', zh: 'GGUF', en: 'GGUF', def: 'llama.cpp 生态的单文件模型格式，自带量化与元信息，主打在 CPU 和消费级设备上跑起来。', chapter: 'T8'},
 ];

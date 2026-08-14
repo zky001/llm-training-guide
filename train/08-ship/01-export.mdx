@@ -1,0 +1,430 @@
+---
+sidebar_position: 1
+title: T8.1 导出、合并与量化打包
+description: 分布式 checkpoint → HF 标准目录 → 合并适配器 → 量化，每一步的参数与验证方法。
+---
+
+# T8.1 导出、合并与量化打包
+
+`ckpt/step_00028600/` 里躺着一堆分片文件。别人拿到它跑不起来——缺配置、缺分词器、格式也不标准。
+
+这一节把它变成一个**标准的、别人 `from_pretrained` 一行就能加载的模型目录**，再顺手做一版量化的。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["ckpt/ 分片 checkpoint"] --> B["1. 汇总权重<br/>分片 → 完整"]
+    B --> C["2. 转成 HF 格式<br/>改键名 + 写 config"]
+    C --> D["3. 合并 LoRA<br/>如果用了适配器"]
+    D --> E["4. 补全目录<br/>tokenizer + 模板 + 卡片"]
+    E --> F["5. 验证一致性<br/>与训练时输出比对"]
+    F --> G["6. 量化<br/>AWQ / GPTQ / GGUF"]
+    G --> H["7. 量化后再验证<br/>掉点在容忍范围内吗"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | FSDP 分片汇总成完整权重 | 完整 state_dict |
+| 2 | 键名映射 + 生成标准 config | `model.safetensors` + `config.json` |
+| 3 | 把 LoRA 权重加回底座 | 合并后的权重 |
+| 4 | 放齐分词器、对话模板、说明 | 完整模型目录 |
+| 5 | 同一输入的 logits 对比 | 一致性报告 |
+| 6 | 4 位量化 | 量化版本 |
+| 7 | 量化前后的评测对比 | 掉点报告 |
+
+## 🧭 方法论
+
+### 一个「能用」的模型目录长什么样
+
+```text
+miniqwen-0.5b-chat/
+├── config.json                 # 架构参数（层数、维度、rope_theta……）
+├── generation_config.json      # 默认采样参数
+├── model.safetensors           # 权重（大模型会分片 + index 文件）
+├── tokenizer.json              # 分词器（T1.4 训的）
+├── tokenizer_config.json       # ★ 含 chat_template，缺了模型就不会对话
+├── special_tokens_map.json
+└── README.md                   # 模型卡片：训练配方、评测、局限、许可
+```
+
+**最容易漏的是 `tokenizer_config.json` 里的 `chat_template`。** 少了它，别人用你的模型时拼不出正确的对话格式，效果会莫名其妙地差——这是 [T6.1](../06-posttrain/01-sft-data.mdx) 那条「训练推理模板必须一致」的部署侧后果。
+
+### <Term id="merge-adapter">适配器合并</Term>的两个陷阱
+
+| 陷阱 | 说明 | 对策 |
+| --- | --- | --- |
+| **QLoRA 合并到量化底座** | 训练时底座是 NF4 量化的，直接合并会把量化误差固化进权重 | **合并到未量化的原始底座**，用 bf16 |
+| dtype 不一致 | LoRA 权重是 fp32，底座是 bf16，相加时的舍入 | 先转成 fp32 算 `ΔW`，加完再转回 bf16 |
+
+合并之后模型结构与原始底座完全相同，推理**零额外开销**——这是 <Term id="lora">LoRA</Term> 的白赚好处（上篇 [5.7 节](/docs/post-training/lora)）。
+
+如果要服务多个定制版本，也可以**不合并**，用一个底座热插拔多张适配器。
+
+### 量化方案怎么选
+
+| 方案 | 位宽 | 需要校准数据 | 适合 |
+| --- | --- | --- | --- |
+| **<Term id="awq">AWQ</Term>** | 4 位 | 是（几百条） | **GPU 部署的默认选择** |
+| GPTQ | 4 位 | 是 | 同上，生态也成熟 |
+| <Term id="gguf">GGUF</Term> | 2~8 位可选 | 否（部分变体需要） | **CPU / 消费级设备**（llama.cpp） |
+| bitsandbytes NF4 | 4 位 | 否 | 训练时用（[T6.3](../06-posttrain/03-lora-qlora.mdx)），推理效率一般 |
+| FP8 | 8 位 | 否 | H100 及以后，几乎无损 |
+
+判断规则：
+
+- **GPU 服务** → AWQ 或 GPTQ（vLLM 都支持）。
+- **本地/CPU 跑** → GGUF。
+- **只是想省点显存、不在乎极致性能** → FP8 或直接 bf16。
+
+**量化的诚实预期**（2026 年）：
+
+| 位宽 | 典型掉点 | 显存 |
+| --- | --- | --- |
+| bf16 | 基准 | 1.0× |
+| FP8 | < 0.5% | 0.5× |
+| **4 位（AWQ/GPTQ）** | **1%~3%** | **0.3×** |
+| 3 位 | 5%~15% | 0.25× |
+| 2 位 | 大幅退化 | 0.2× |
+
+**小模型对量化更敏感**——0.5B 模型 4 位量化的掉点可能达到 5%，而 70B 模型只掉 1%。本课 base 档如果对质量敏感，FP8 是更稳的选择。
+
+## 💻 核心代码
+
+### 分片汇总与格式转换
+
+```python
+# scripts/export_hf.py —— checkpoint → HuggingFace 标准目录
+import json, torch, shutil
+from pathlib import Path
+from safetensors.torch import save_file, load_file
+
+def consolidate_fsdp(ckpt_dir: str) -> dict:
+    """FSDP 分片汇总。★ 大模型要用 offload_to_cpu，否则 rank0 装不下。"""
+    import torch.distributed.checkpoint as dcp
+    sd = {}
+    dcp.load({"model": sd}, checkpoint_id=ckpt_dir)
+    return sd["model"]
+
+
+KEY_MAP = {                       # 自定义模型 → HF 命名约定
+    "wte.weight":            "model.embed_tokens.weight",
+    "blocks.{i}.ln1.weight": "model.layers.{i}.input_layernorm.weight",
+    "blocks.{i}.attn.wq.weight": "model.layers.{i}.self_attn.q_proj.weight",
+    "blocks.{i}.attn.wk.weight": "model.layers.{i}.self_attn.k_proj.weight",
+    "blocks.{i}.attn.wv.weight": "model.layers.{i}.self_attn.v_proj.weight",
+    "blocks.{i}.attn.wo.weight": "model.layers.{i}.self_attn.o_proj.weight",
+    "blocks.{i}.ln2.weight": "model.layers.{i}.post_attention_layernorm.weight",
+    "blocks.{i}.mlp.gate.weight": "model.layers.{i}.mlp.gate_proj.weight",
+    "blocks.{i}.mlp.up.weight":   "model.layers.{i}.mlp.up_proj.weight",
+    "blocks.{i}.mlp.down.weight": "model.layers.{i}.mlp.down_proj.weight",
+    "ln_f.weight":           "model.norm.weight",
+    "head.weight":           "lm_head.weight",
+}
+
+def to_hf_names(sd: dict, n_layer: int) -> dict:
+    out = {}
+    for k, v in sd.items():
+        mapped = None
+        for pat, target in KEY_MAP.items():
+            if "{i}" in pat:
+                for i in range(n_layer):
+                    if k == pat.format(i=i):
+                        mapped = target.format(i=i); break
+            elif k == pat:
+                mapped = target
+            if mapped: break
+        if mapped is None:
+            print(f"⚠️ 未映射的键：{k}（将被丢弃，请确认这是预期的）")
+            continue
+        out[mapped] = v.to(torch.bfloat16).contiguous()
+    return out
+
+
+def write_config(out_dir: Path, cfg: dict):
+    """★ config.json 必须包含 rope_theta 和 max_position_embeddings，
+       否则 T5.2 扩窗的成果会在部署时丢失。"""
+    json.dump({
+        "architectures": ["Qwen2ForCausalLM"],   # 用兼容的架构名，能直接被 transformers 加载
+        "model_type": "qwen2",
+        "hidden_size": cfg["d_model"],
+        "num_hidden_layers": cfg["n_layer"],
+        "num_attention_heads": cfg["n_head"],
+        "num_key_value_heads": cfg["n_kv_head"],
+        "intermediate_size": cfg["ffn_hidden"],
+        "vocab_size": cfg["vocab_size"],
+        "max_position_embeddings": cfg["max_seq_len"],   # ★ T5.2 扩窗后的值
+        "rope_theta": cfg["rope_theta"],                 # ★ 别忘了
+        "rms_norm_eps": cfg.get("norm_eps", 1e-6),
+        "tie_word_embeddings": cfg.get("tie_embeddings", True),
+        "torch_dtype": "bfloat16",
+        "bos_token_id": cfg["bos_id"], "eos_token_id": cfg["eos_id"],
+    }, open(out_dir / "config.json", "w"), indent=2)
+```
+
+### 合并 LoRA
+
+```python
+# scripts/merge_lora.py —— 适配器合并
+import torch
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+def merge(base_path: str, adapter_path: str, out_path: str, was_qlora=False):
+    """★ 关键：QLoRA 训练的适配器，必须合并到「未量化」的原始底座上。
+       合并到量化底座会把量化误差永久固化进权重。"""
+    if was_qlora:
+        print("QLoRA 适配器 → 加载 bf16 原始底座（不是训练时的 4 位版本）")
+    model = AutoModelForCausalLM.from_pretrained(
+        base_path, torch_dtype=torch.bfloat16, device_map="cpu")  # CPU 上合并省显存
+
+    model = PeftModel.from_pretrained(model, adapter_path)
+    model = model.merge_and_unload()          # 执行 W += BA × (alpha/r)
+
+    model.save_pretrained(out_path, safe_serialization=True)
+    AutoTokenizer.from_pretrained(base_path).save_pretrained(out_path)
+    print(f"✅ 已合并 → {out_path}（结构与原底座相同，推理零额外开销）")
+```
+
+### 补全 chat_template
+
+```python
+# scripts/write_template.py —— ★ 最容易漏的一步
+CHAT_TEMPLATE = (
+    "{% for m in messages %}"
+    "{{ '<|im_start|>' + m['role'] + '\n' + m['content'] + '<|im_end|>' + '\n' }}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+)
+
+def attach_template(model_dir: str, tokenizer):
+    """把 T6.1 用的模板写进 tokenizer_config.json。
+       缺了它，别人加载模型后拼不出正确格式，效果会莫名其妙地差。"""
+    tokenizer.chat_template = CHAT_TEMPLATE
+    tokenizer.save_pretrained(model_dir)
+
+    # 立刻验证：渲染出来的字符串必须与训练时逐字节相同
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": "你好"}],
+        tokenize=False, add_generation_prompt=True)
+    expected = "<|im_start|>user\n你好<|im_end|>\n<|im_start|>assistant\n"
+    assert rendered == expected, f"模板不一致！\n实际: {rendered!r}\n期望: {expected!r}"
+    print("✅ chat_template 已写入并验证")
+```
+
+### 一致性验证
+
+```python
+# scripts/verify_export.py —— 导出前后必须一致
+@torch.no_grad()
+def verify_export(original_model, exported_dir: str, tokenizer, tol=1e-3):
+    """★ 用同一段输入比对 logits。导出只是搬运，数值不该变。"""
+    from transformers import AutoModelForCausalLM
+    exported = AutoModelForCausalLM.from_pretrained(
+        exported_dir, torch_dtype=torch.bfloat16).cuda().eval()
+
+    ids = tokenizer.encode("人工智能的核心是", return_tensors="pt").cuda()
+    a = original_model(ids).logits.float()
+    b = exported(input_ids=ids).logits.float()
+
+    max_diff = (a - b).abs().max().item()
+    print(f"最大 logits 差异 {max_diff:.2e}", end="  ")
+    assert max_diff < tol, "❌ 导出后数值不一致——检查键名映射和 dtype 转换"
+    print("✅")
+
+    # 再看生成结果是否一致（贪心解码应完全相同）
+    ga = original_model.generate(ids, max_new_tokens=32, do_sample=False)
+    gb = exported.generate(ids, max_new_tokens=32, do_sample=False)
+    assert (ga == gb).all(), "❌ 贪心生成结果不同"
+    print("✅ 贪心生成结果一致")
+```
+
+### 量化
+
+```python
+# scripts/quantize_awq.py —— AWQ 4 位量化
+from awq import AutoAWQForCausalLM
+from transformers import AutoTokenizer
+
+def quantize_awq(model_dir: str, out_dir: str, calib_texts: list[str]):
+    """★ 校准数据要和实际使用场景同分布——
+       用英文语料校准的模型，中文表现会更差。"""
+    model = AutoAWQForCausalLM.from_pretrained(model_dir, device_map="cuda")
+    tok = AutoTokenizer.from_pretrained(model_dir)
+
+    model.quantize(tok, quant_config={
+        "w_bit": 4,
+        "q_group_size": 128,      # 每 128 个权重共享一个缩放因子；调小更准更占空间
+        "zero_point": True,       # 非对称量化，通常比对称好
+        "version": "GEMM",        # GEMM 快；GEMV 在小 batch 下更优
+    }, calib_data=calib_texts)
+
+    model.save_quantized(out_dir)
+    tok.save_pretrained(out_dir)
+    print(f"✅ AWQ 4bit → {out_dir}")
+```
+
+<QuantizationDemo />
+
+用这个实验建立对量化误差的直观：从 16 位一路降到 4 位、3 位、2 位，看权重分布被压成什么样。**注意 4 位到 3 位那一步的跳变**——这正是「4 位是甜点、3 位以下急剧退化」的可视化。
+
+### 量化后验证
+
+```python
+# scripts/verify_quant.py —— 量化掉点评估
+def verify_quantization(fp16_model, quant_model, eval_suite, tokenizer):
+    """★ 三项都要看，只看困惑度会漏掉「生成质量塌了但 ppl 没怎么变」的情况。"""
+    # ① 困惑度：最敏感的指标
+    ppl_a, ppl_b = perplexity(fp16_model, ...), perplexity(quant_model, ...)
+    print(f"① 困惑度 {ppl_a:.3f} → {ppl_b:.3f}（{(ppl_b/ppl_a-1):+.1%}）", end="  ")
+    print("✅" if ppl_b / ppl_a < 1.05 else "🚨 涨超 5%，量化损失过大")
+
+    # ② 下游评测：用 T7.2 的套件
+    for name in eval_suite:
+        a, b = eval_suite[name](fp16_model), eval_suite[name](quant_model)
+        d = (b - a) / a
+        print(f"② {name} {a:.1%} → {b:.1%}（{d:+.1%}）", end="  ")
+        print("✅" if d > -0.03 else "🚨 掉超 3%")
+
+    # ③ 人工抽样：量化最容易伤到「长文连贯性」，而这在自动指标上不明显
+    print("③ 请人工检查 20 条长回答的连贯性——量化模型常在长文本后段开始跑题")
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `safe_serialization` | 用 safetensors | **`True`** | pickle 格式加载时执行代码，有安全风险 | 固定 |
+| 分片大小 | 权重文件切多大 | 5 GB | 太大 → 加载时内存峰值高 | 大模型默认分片 |
+| `w_bit` | 量化位宽 | **4** | 3 位以下急剧退化 | 显存极紧才考虑 3 位 |
+| `q_group_size` | 每组共享缩放因子 | **128** | 调小（64/32）→ 更准但文件更大 | 掉点多时调到 64 |
+| `zero_point` | 非对称量化 | `True` | 对称量化略快但通常更不准 | 一般不动 |
+| 校准数据量 | AWQ/GPTQ 用多少条 | 128 ~ 512 条 | 太少 → 缩放因子估不准 | 一般 256 条够 |
+| **校准数据分布** | 校准文本的来源 | **与实际使用同分布** | 用英文校准中文模型会明显更差 | **必须匹配** |
+| 量化掉点容忍 | 多大算不可接受 | 困惑度涨 < 5%、下游掉 < 3% | — | 按业务定 |
+
+**三档配方**：
+
+| | nano（本地跑） | base（miniqwen-0.5b） | scale（70B 服务） |
+| --- | --- | --- | --- |
+| 主发布格式 | GGUF Q4_K_M | **bf16 safetensors** | bf16 + AWQ 两个版本 |
+| 是否量化 | 是（要在 CPU 跑） | 可选（0.5B 本来就只占 1GB） | **必须**（省显存提并发） |
+| 量化方案 | GGUF | FP8 或 AWQ | AWQ（GPU）+ GGUF（社区） |
+| 校准数据 | 128 条中文 | 256 条（配比同训练） | 512 条 |
+| 预期掉点 | 3%~8%（小模型敏感） | 1%~5% | **1%~2%** |
+| 目录大小 | 40 MB | 1.0 GB（bf16） | 140 GB / 40 GB（量化后） |
+
+:::caution 常见坑
+- **现象**：别人加载你的模型，对话效果特别差。**原因**：`tokenizer_config.json` 里没有 `chat_template`，对方拼出来的格式和训练时不一致。**怎么办**：**导出时必须写入模板并当场验证渲染结果**（示例代码的 `attach_template`）。这是最常见的发布事故。
+- **现象**：QLoRA 训的适配器合并后效果明显下降。**原因**：合并到了 4 位量化的底座上，量化误差被固化。**怎么办**：加载 **bf16 的原始底座**再合并。
+- **现象**：`config.json` 里 `max_position_embeddings` 还是 2048，[T5.2](../05-midtrain/02-long-context.mdx) 扩窗的成果丢了。**原因**：导出时用了旧配置。**怎么办**：`rope_theta` 和 `max_position_embeddings` 两个字段必须同步更新——它们决定了部署时的 RoPE 行为。
+- **现象**：量化后中文能力大幅下降但英文正常。**原因**：校准数据全是英文。**怎么办**：**校准数据必须与实际使用场景同分布**——中英混合的模型就用中英混合的校准集，配比参照训练配比。
+- **现象**：0.5B 模型 4 位量化后掉了 8%。**原因**：小模型对量化更敏感（参数少，每个都更重要）。**怎么办**：小模型本来就不占显存，**没必要量化**；真要压缩用 FP8。
+- **现象**：导出后 logits 对不上。**原因**：键名映射漏了某些权重，或者 dtype 转换有问题。**怎么办**：跑 `verify_export`——它会在最大差异超过阈值时直接失败。**未映射的键要打印出来人工确认**，不能静默丢弃。
+- **现象**：量化模型的困惑度只涨了 2%，但实际用起来长文本会跑题。**原因**：困惑度对「长距离连贯性」不敏感。**怎么办**：量化后必须人工抽查 20 条长回答——这是自动指标测不出来的失效模式。
+:::
+
+<DeepDive title="AWQ 的激活感知、group_size 的空间账、以及模型卡片该写什么">
+
+**AWQ 为什么比朴素量化好。** 朴素的 4 位量化对所有权重一视同仁。<Term id="awq">AWQ</Term> 的观察是：**不是所有权重同等重要**——那些对应「激活值大」的输入通道的权重，量化误差被放大得更厉害。
+
+做法是：用校准数据统计各输入通道的激活幅度，对重要通道的权重先乘一个缩放因子 $s$ 再量化（相当于给它们更多有效位数），推理时在对应的激活上除以 $s$ 补偿。数学上等价，但量化误差显著降低。
+
+**这也解释了为什么校准数据的分布至关重要**：激活统计来自校准数据，用英文文本统计出的「重要通道」与中文场景可能不同。
+
+**`q_group_size` 的空间账。** 4 位量化里，每 `g` 个权重共享一组缩放参数（scale + zero_point，通常各 16 位）：
+
+$$
+\text{实际位宽} = 4 + \frac{32}{g}
+$$
+
+| `g` | 实际位宽 | 相对 bf16 |
+| --- | --- | --- |
+| 32 | 5.0 | 31% |
+| 64 | 4.5 | 28% |
+| **128** | **4.25** | **27%** |
+| 256 | 4.125 | 26% |
+
+$g$ 从 128 降到 32 只多占 18% 空间，但量化精度明显提升。**掉点超标时，先试 `g=64` 再考虑换方案。**
+
+**为什么小模型对量化更敏感。** 两个角度：
+
+1. **冗余度**。大模型的参数有大量冗余（这也是剪枝、蒸馏有效的原因），少数权重的精度损失能被其它路径补偿。小模型每个参数都在「干活」。
+2. **相对误差的传播**。量化误差是相对的（约 $2^{-4}$ 量级），但小模型的层数少，误差没有被后续层「平均掉」的机会。
+
+经验数据（2026 年，4 位 AWQ）：
+
+| 模型规模 | 典型掉点 |
+| --- | --- |
+| 0.5B | 3%~8% |
+| 7B | 1%~3% |
+| 70B | 0.5%~1.5% |
+
+**所以 0.5B 模型量化的性价比很低**：bf16 才占 1 GB，量化到 0.3 GB 省下的显存不值那几个百分点。
+
+**模型卡片（README.md）该写什么。** 一份负责任的模型卡片包含：
+
+1. **模型概况**：参数量、架构、上下文长度、语言。
+2. **训练配方**：数据来源与配比、训练 token 数、关键超参、算力消耗。**这是让别人能复现的核心。**
+3. **评测结果**：[T7.2](../07-eval/02-ablation.mdx) 的报告，含协议和误差棒。
+4. **已知局限**：哪些任务做不好、哪些场景不适用、有没有已知的偏见。
+5. **许可与数据来源**：训练数据的许可、模型权重的许可。
+6. **使用方式**：加载代码片段、对话模板示例、推荐的采样参数。
+
+第 4 条最容易被略过，也最重要——**诚实地写出局限，比多报几个百分点的分数更有价值**。
+
+**关于「架构名要用兼容的」这个技巧。** 示例代码里把 `architectures` 写成了 `Qwen2ForCausalLM`。这不是造假，而是因为本课的模型结构（RMSNorm + SwiGLU + RoPE + GQA）与那个架构完全一致——用一个已被 `transformers` 支持的架构名，别人就不需要 `trust_remote_code=True` 也不需要装你的自定义代码。
+
+**前提是结构真的一致。** 如果你的模型有独特改动，就必须提供自定义建模代码并注明 `trust_remote_code`——这时候要在模型卡片里明确说明，因为它意味着加载你的模型会执行你的代码。
+
+</DeepDive>
+
+:::tip 本节要点
+- 导出目录里**最容易漏也最致命的是 `chat_template`**——缺了它别人拼不出正确格式，效果会莫名其妙地差；写入后要当场验证渲染结果逐字节正确。
+- QLoRA 的适配器**必须合并到未量化的 bf16 原始底座**上，否则量化误差被永久固化。
+- 量化的校准数据**必须与实际使用场景同分布**；`q_group_size` 从 128 降到 64 只多占 18% 空间但精度明显提升。
+- **小模型（0.5B）量化性价比很低**（掉点 3%~8% 而 bf16 本来只占 1GB）；量化后必须人工抽查长文本连贯性——这是困惑度测不出来的失效模式。
+:::
+
+<Quiz questions={[
+  {
+    q: '你发布了模型，用户反馈「对话效果很差，像在续写而不是回答」。最可能漏了什么？',
+    options: [
+      '忘了做 SFT',
+      '`tokenizer_config.json` 里没写 `chat_template`——用户拼出的对话格式与训练时不一致，模型认不出这是对话',
+      '权重导出错误',
+      '量化掉点太多',
+    ],
+    answer: 1,
+    explanation: '模型学到的是「看到这个精确的前缀就开始回答」。没有 chat_template，用户只能自己猜格式或用默认模板，与训练时差一个换行都会让模型行为退化到接近基座续写。这是最常见的发布事故，且症状很有迷惑性——看起来像模型没训好。',
+  },
+  {
+    q: '用 QLoRA（NF4 量化底座）训练的适配器，合并时应该加载哪个底座？',
+    options: [
+      '训练时用的 4 位量化底座，保持一致',
+      'bf16 的原始未量化底座——合并到量化底座会把量化误差永久固化进合并后的权重',
+      '任意版本都可以，合并结果一样',
+      '需要重新量化后再合并',
+    ],
+    answer: 1,
+    explanation: 'QLoRA 的量化只是训练期的显存手段，适配器学到的是「相对原始权重的修正」。合并到 4 位底座意味着把「量化误差 + 适配器修正」一起写进权重，量化损失变成永久的。正确做法是加载 bf16 原始底座再合并，得到一个干净的全精度模型（之后想量化可以再单独做）。',
+  },
+  {
+    q: '0.5B 模型做 4 位 AWQ 量化，评测掉了 8%。最合理的判断是？',
+    options: [
+      '量化实现有 bug，需要排查',
+      '小模型对量化本来就更敏感（参数冗余少、层数少误差难被平均），而 0.5B 的 bf16 版本只占 1GB——这个规模没必要量化，用 FP8 或直接 bf16 更划算',
+      '应该改用 2 位量化换更多空间',
+      '换 GPTQ 就能解决',
+    ],
+    answer: 1,
+    explanation: '掉点随模型规模递减是已知规律：0.5B 掉 3%~8%、7B 掉 1%~3%、70B 掉 0.5%~1.5%。小模型每个参数都在「干活」，冗余度低。而 0.5B 的 bf16 只占 1GB，量化到 0.3GB 省下的显存不值这几个百分点。2 位会更糟，换 GPTQ 也只是同量级的方案。',
+  },
+]} />
+
+## 延伸阅读
+
+- [AWQ: Activation-aware Weight Quantization (Lin et al., 2023)](https://arxiv.org/abs/2306.00978)——激活感知量化的原理。
+- [safetensors 文档](https://huggingface.co/docs/safetensors)、[llama.cpp GGUF 说明](https://github.com/ggerganov/llama.cpp)——两种主流格式。
+- 上篇 [6.3 量化](/docs/inference/quantization)、[5.7 LoRA](/docs/post-training/lora)——原理与交互实验。
+- 下一节 [T8.2 部署自测与全流程总配方](./02-serve-and-recipe.mdx)：起服务、压测，以及全课 31 节的总配方表。

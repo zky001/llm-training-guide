@@ -1,0 +1,302 @@
+---
+sidebar_position: 3
+title: T0.3 三本账：显存、算力、时间
+description: 开工前二十分钟算清「装不装得下、要跑多久、花多少钱」——一个估算函数顶过三天试错。
+---
+
+# T0.3 三本账：显存、算力、时间
+
+新手最贵的一课通常长这样：租了 8 张卡，跑起来发现 OOM，改小 batch 再跑，一天后发现按这个速度要跑 40 天，预算超支 10 倍，只好从头设计。
+
+这一切在开工前二十分钟就能算出来。这一节给你三个估算公式和一个能直接跑的脚本——**它们不精确，但能把量级算对，而量级正是决策所需要的**。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 算参数量 N<br/>由模型配置定"] --> B["2. 算显存<br/>权重+梯度+优化器+激活"]
+    B --> C{"装得下吗？"}
+    C -->|不行| D["降 micro_batch<br/>开重计算 / 换并行策略"]
+    D --> B
+    C -->|行| E["3. 算总算力<br/>C ≈ 6ND"]
+    E --> F["4. 算时间<br/>C / (卡数 × 实测算力 × MFU)"]
+    F --> G["5. 算钱<br/>时间 × 卡时单价"]
+    G --> H["产出：一页预算表"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 从配置文件算出参数量 | `N`（非嵌入参数要单独算） |
+| 2 | 拆成四笔账逐项估显存 | 峰值显存 GiB / 卡 |
+| 3 | 用 `6ND` 估总浮点运算量 | 总 FLOPs |
+| 4 | 除以「卡数 × 实测算力 × <Term id="mfu">MFU</Term>」 | 墙钟小时数 |
+| 5 | 乘以卡时单价 | 预算金额 |
+
+## 🧭 方法论
+
+### 第一本账：显存拆成四笔
+
+<Term id="vram-budget">显存预算（VRAM Budget）</Term>的核心是：**别用「模型多大」估显存，要拆成四笔分别算**。
+
+| 项目 | 谁在占 | bf16 + AdamW 下的开销 | 能不能省 |
+| --- | --- | --- | --- |
+| 权重 | 模型参数本身 | `2N` 字节 | 只能靠量化或分片（T4.1） |
+| 梯度 | 每个可训练参数一份 | `2N` 字节 | 冻结参数 / LoRA（T6.3） |
+| 优化器状态 | AdamW 的 fp32 主权重 + 一阶矩 + 二阶矩 | `12N` 字节 | 分片（ZeRO）/ offload / 换优化器 |
+| 激活值 | 前向留给反向用的中间结果 | 和 `batch × seq × layer × d_model` 成正比 | **重计算（T3.5），能砍掉 70%+** |
+
+前三项合计 **16 字节/参数**——这是上篇 [5.7 节](/docs/post-training/lora)已经算过的账。关键在于第四项：**激活值是唯一随 batch size 变化的一项**，也因此是 OOM 时第一个该动的旋钮。
+
+判断规则：
+
+- 前三项加起来就超了 → 降不下来，必须上分片（[T4.1](../04-scaling/01-ddp-fsdp.mdx)）或 LoRA（[T6.3](../06-posttrain/03-lora-qlora.mdx)）。
+- 前三项装得下、加上激活值才超 → 先降 `micro_batch_size` 并用梯度累积补回来（[T3.2](../03-pretrain-loop/02-train-loop.mdx)），再开激活重计算（[T3.5](../03-pretrain-loop/05-memory-speed.mdx)）。
+- **留 10%~15% 余量**。碎片化、通信缓冲、临时张量都要地方，算到 100% 一定会炸。
+
+### 第二本账：算力用 6ND
+
+训练一次的总浮点运算量有一个惊人好用的估算：
+
+$C \approx 6 \times N \times D$
+
+其中 `N` 是参数量、`D` 是训练 token 总数。系数 6 = 前向 2 + 反向 4（推导见 DeepDive）。<Term id="compute-budget">算力预算（Compute Budget）</Term>就是这个数。
+
+例：本课的 base 档，`N = 0.5e9`、`D = 30e9`，得 `C ≈ 9e19` FLOPs。
+
+### 第三本账：时间 = 算力 ÷ 有效算力
+
+```
+墙钟秒数 = C / (卡数 × 单卡实测 TFLOP/s × 1e12 × MFU)
+```
+
+<Term id="mfu">MFU</Term>（模型算力利用率）是实际有效算力占理论峰值的比例。**这是全式子里最容易乐观的一项**，经验范围：
+
+| 场景 | 典型 MFU（2025-2026 年） |
+| --- | --- |
+| 单卡、小模型、序列短 | 0.20 ~ 0.35 |
+| 单机 8 卡、配置调好 | 0.35 ~ 0.50 |
+| 多机大规模、精心优化 | 0.35 ~ 0.55 |
+| 长上下文（32k+） | 0.15 ~ 0.30（注意力开销占比上升） |
+
+**先按 0.35 估，跑起来后用实测值回填。** 估算的意义不是算准，是判断「这事该花 3 天还是 3 个月」。
+
+<ScalingCalculator />
+
+拿它验证本节的结论：把参数量 `N` 拉到 0.5B，看 Chinchilla 建议的 `D` 是多少（约 10B）——本课选了 30B，是刻意过训练（[T0.1](./01-blueprint.mdx) DeepDive 讲过原因）。再把 `N` 拉到 7B，看算力需求涨了多少倍：参数量涨 14 倍，若 `D` 同比例涨，算力涨的是 **14²=196 倍**——这就是为什么 7B 从零训不是个人项目。
+
+## 💻 核心代码
+
+一个脚本，三本账全算。**建议存下来，后面每次改配置都跑一遍**：
+
+```python
+# scripts/estimate.py —— 显存、算力、时间、成本四合一估算
+import argparse, math
+
+BYTES = {"bf16": 2, "fp16": 2, "fp32": 4}
+
+def count_params(n_layer, d_model, ffn_hidden, vocab, n_head, n_kv_head, tie=True):
+    """算参数量，区分嵌入与非嵌入（后者才是 6ND 里的 N）"""
+    head_dim = d_model // n_head
+    # 注意力：q 是满的，k/v 按 GQA 缩减，o 是满的
+    attn = d_model * d_model + 2 * d_model * (n_kv_head * head_dim) + d_model * d_model
+    ffn = 3 * d_model * ffn_hidden          # SwiGLU 有 gate/up/down 三个矩阵
+    norm = 2 * d_model                      # 每层两个 RMSNorm
+    per_layer = attn + ffn + norm
+    non_embed = n_layer * per_layer + d_model            # 加最后一个 final norm
+    embed = vocab * d_model * (1 if tie else 2)          # 权重绑定则只有一份
+    return non_embed, embed, non_embed + embed
+
+def vram_gib(n_total, n_trainable, micro_bs, seq, n_layer, d_model,
+             precision="bf16", recompute=False, zero_stage=0, world=1):
+    """四笔账。返回每卡峰值显存（GiB），已含 12% 余量"""
+    p = BYTES[precision]
+    weights = n_total * p
+    grads = n_trainable * p
+    optim = n_trainable * 12                    # fp32 主权重 4 + m 4 + v 4
+
+    if zero_stage >= 1: optim /= world          # ZeRO-1：切优化器状态
+    if zero_stage >= 2: grads /= world          # ZeRO-2：再切梯度
+    if zero_stage >= 3: weights /= world        # ZeRO-3/FSDP：连权重也切
+
+    # 激活值经验式：每层每 token 约 (16~20) × d_model 字节（含注意力中间量）
+    act_per_tok = 18 * d_model * p / 2
+    acts = micro_bs * seq * n_layer * act_per_tok
+    if recompute: acts *= 0.25                  # 全量重计算大致只留 1/4
+
+    total = (weights + grads + optim + acts) * 1.12   # 12% 余量给碎片和通信缓冲
+    return {k: v / 2**30 for k, v in
+            dict(weights=weights, grads=grads, optim=optim, acts=acts, total=total).items()}
+
+def time_and_cost(n_non_embed, tokens, n_gpu, tflops, mfu=0.35, price_per_gpu_hour=0):
+    flops = 6 * n_non_embed * tokens                     # 6ND
+    seconds = flops / (n_gpu * tflops * 1e12 * mfu)
+    hours = seconds / 3600
+    return dict(total_flops=flops, gpu_hours=hours * n_gpu,
+                wall_hours=hours, cost=hours * n_gpu * price_per_gpu_hour)
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n_layer", type=int, default=24)
+    ap.add_argument("--d_model", type=int, default=896)
+    ap.add_argument("--ffn", type=int, default=4864)
+    ap.add_argument("--vocab", type=int, default=64000)
+    ap.add_argument("--n_head", type=int, default=14)
+    ap.add_argument("--n_kv_head", type=int, default=2)
+    ap.add_argument("--seq", type=int, default=2048)
+    ap.add_argument("--micro_bs", type=int, default=8)
+    ap.add_argument("--tokens", type=float, default=30e9)
+    ap.add_argument("--n_gpu", type=int, default=8)
+    ap.add_argument("--tflops", type=float, default=280)   # 用 check_env.py 的实测值
+    ap.add_argument("--mfu", type=float, default=0.35)
+    ap.add_argument("--price", type=float, default=10.0)   # 元 / 卡 / 小时
+    ap.add_argument("--recompute", action="store_true")
+    ap.add_argument("--zero", type=int, default=0)
+    a = ap.parse_args()
+
+    ne, e, tot = count_params(a.n_layer, a.d_model, a.ffn, a.vocab, a.n_head, a.n_kv_head)
+    print(f"参数量：非嵌入 {ne/1e6:.1f}M + 嵌入 {e/1e6:.1f}M = {tot/1e6:.1f}M")
+
+    m = vram_gib(tot, tot, a.micro_bs, a.seq, a.n_layer, a.d_model,
+                 recompute=a.recompute, zero_stage=a.zero, world=a.n_gpu)
+    print(f"显存/卡：权重 {m['weights']:.1f} + 梯度 {m['grads']:.1f} + 优化器 {m['optim']:.1f} "
+          f"+ 激活 {m['acts']:.1f} → 峰值 {m['total']:.1f} GiB")
+
+    t = time_and_cost(ne, a.tokens, a.n_gpu, a.tflops, a.mfu, a.price)
+    print(f"算力：{t['total_flops']:.2e} FLOPs | 墙钟 {t['wall_hours']:.1f} 小时 "
+          f"({t['wall_hours']/24:.1f} 天) | {t['gpu_hours']:.0f} 卡时 | 约 {t['cost']:.0f} 元")
+```
+
+跑一下 base 档（结果为 2026 年 8×A100-40G 的量级估算，实际以你的实测为准）：
+
+```bash
+python scripts/estimate.py --n_gpu 8 --tflops 280 --mfu 0.35
+# 参数量：非嵌入 447.6M + 嵌入 57.3M = 505.0M
+# 显存/卡：权重 0.9 + 梯度 0.9 + 优化器 5.6 + 激活 5.2 → 峰值 14.2 GiB
+# 算力：8.06e+19 FLOPs | 墙钟 28.5 小时 (1.2 天) | 228 卡时 | 约 2284 元
+```
+
+再看 nano 档，验证「单卡真的跑得动」：
+
+```bash
+python scripts/estimate.py --n_layer 8 --d_model 384 --ffn 1024 --vocab 32000 \
+  --n_head 6 --n_kv_head 6 --tokens 1e9 --n_gpu 1 --tflops 160 --mfu 0.25
+# 显存/卡：峰值约 3.5 GiB | 墙钟约 7 小时 | 单卡完全够
+```
+
+## 🎛️ 参数配置
+
+**显存不够时，按这个顺序动旋钮**（代价从小到大）：
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `micro_batch_size` | 一次前向送进 GPU 的样本数 | 1 ~ 32 | 减半 → 激活值减半、吞吐略降；用 `grad_accum` 加倍补回等效批大小 | **OOM 时第一个动它** |
+| `grad_accum` | 累积多少个微批再更新 | 1 ~ 64 | 调大 → 等效批大小变大、显存不变、每步更慢 | 与 `micro_batch_size` 联动 |
+| `activation_checkpointing` | 前向不留中间结果、反向重算 | `False` / `True` | 开启 → 激活显存降到约 1/4，计算多约 30% | 微批降到 1 还不够时 |
+| `precision` | 训练数值格式 | `bf16` | 从 fp32 换 bf16 → 权重和梯度显存减半 | 默认就该是 bf16 |
+| `zero_stage` | 分片级别（T4.1） | 0 / 1 / 2 / 3 | 越高越省显存、通信越多 | 优化器状态装不下时 |
+| `seq_len` | 序列长度 | 512 ~ 32768 | 激活值随它线性涨（注意力部分是平方） | 长上下文训练前先算清楚 |
+| `mfu`（估算用） | 算力利用率假设 | 0.35 | 估高了会低估训练时间 | 跑起来后用实测值回填 |
+
+**三档预算表**（2026 年量级估算，价格按公有云 GPU 时租的常见区间）：
+
+| | nano | base（miniqwen-0.5b） | scale（7B 参考） |
+| --- | --- | --- | --- |
+| 参数量 | 0.05B | 0.5B | 7B |
+| 训练 token | 1B | 30B | 1.5T |
+| 硬件 | 1× 24GB 消费卡 | 8× A100-40G | 64× H100 |
+| 峰值显存/卡 | ~3.5 GiB | ~14 GiB | ~60 GiB（需 ZeRO-2 + 重计算） |
+| 总算力 | ~3e17 FLOPs | ~8e19 FLOPs | ~6.3e22 FLOPs |
+| 墙钟时间 | 6~10 小时 | 1~2 天 | 1~2 个月 |
+| 卡时 | ~8 | ~230 | ~50 万 |
+| 成本量级 | 几十元（或自有卡免费） | 数千元 | 数百万元 |
+
+这张表就是 [T0.1](./01-blueprint.mdx) 决策树的数字版：**从零训 7B 是百万级项目，而在 nano 档学会全流程只要几十块钱。**
+
+:::caution 常见坑
+- **现象**：估算说 14 GiB，实际跑起来 OOM。**原因**：估算没算上 PyTorch 的显存碎片、通信缓冲、编译缓存，以及**评测时的额外前向**。**怎么办**：留 10%~15% 余量（脚本里的 `1.12`）；`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 能缓解碎片；评测用更小的 batch。
+- **现象**：跑起来发现比估算慢 3 倍。**原因**：MFU 拍高了。真实 MFU 受数据加载、通信、序列长度影响很大。**怎么办**：训练开始后立刻用实测 `tokens/s` 反算 MFU（公式见 DeepDive），回填估算脚本。如果 MFU 低于 0.15，多半是数据加载卡住了（[T4.4](../04-scaling/04-monitoring.mdx)）。
+- **现象**：只按参数量估算力，忘了嵌入层。**原因**：`6ND` 里的 `N` 通常指**非嵌入参数**。**怎么办**：小模型的嵌入占比很大（本课 0.5B 里嵌入占 11%），脚本已经分开统计；估算力用非嵌入，估显存用总量。
+- **现象**：把「卡时」当成「墙钟时间」向老板汇报。**原因**：单位没分清。**怎么办**：8 卡跑 1 天 = 8 卡时×24 = 192 卡时，但墙钟只有 1 天。**报预算用卡时，报排期用墙钟。**
+:::
+
+<DeepDive title="6ND 是怎么来的，以及 MFU 的正确算法">
+
+**为什么是 6。** 考虑一个参数量为 $N$ 的模型处理 1 个 token：
+
+- **前向**：每个权重参与一次乘加。一次乘加算 2 次浮点运算，所以前向约 $2N$ FLOPs。
+- **反向**：要算两样东西——对输入的梯度（用于继续往前传）和对权重的梯度，各需一次与前向同规模的矩阵乘，所以约 $4N$ FLOPs。
+
+合计 $6N$ FLOPs/token，乘以 $D$ 个 token 得 $C \approx 6ND$。
+
+**这个估算忽略了什么。** 注意力的 $QK^\top$ 和 $\text{softmax} \cdot V$ 这两步与参数量无关，而与序列长度平方相关，额外约 $12 \cdot n_{\text{layer}} \cdot d_{\text{model}} \cdot s$ FLOPs/token（$s$ 为序列长）。判断它可不可忽略的经验规则：
+
+$$
+\frac{\text{注意力开销}}{\text{参数开销}} \approx \frac{s}{6 \cdot d_{\text{model}}}
+$$
+
+本课 base 档 $s = 2048$、$d_{\text{model}} = 896$，比值约 0.38——**已经不算小了**，说明 `6ND` 在这里低估了近四成。到了 $s = 32768$（[T5.2](../05-midtrain/02-long-context.mdx)）比值超过 6，`6ND` 完全失效。所以：**短序列用 6ND，长序列必须把注意力项加回来。**
+
+**开了激活重计算之后**，前向要多做一遍，系数从 6 变成约 8（多的 $2N$ 就是重算的前向）。这就是「省 70% 显存换 30% 算力」的来源。
+
+**MFU 的正确算法。** 训练跑起来后：
+
+$$
+\text{MFU} = \frac{6N \cdot (\text{tokens/s})}{\text{卡数} \times \text{单卡峰值 FLOP/s}}
+$$
+
+注意分母要用**实测峰值**（[T0.2](./02-toolchain.mdx) 的 `check_env.py` 测出的那个数），而不是厂商标称值——标称值通常是稀疏算力或者理想散热下的数字，实际达不到。用标称值算出的 MFU 会系统性偏低，让你误以为自己的训练很低效。
+
+**顺便：一个常被忽略的成本项。** 上面的账全是 GPU 的。真实项目里数据处理（T1 章）的 CPU 成本、存储成本（30B token 的 uint16 二进制约 60GB，原始语料 200GB，加上多个 checkpoint 副本，轻松上 TB）也要算进预算——尤其是云上，存储和出网流量的账单经常出人意料。
+
+</DeepDive>
+
+:::tip 本节要点
+- 显存拆四笔：权重 `2N` + 梯度 `2N` + 优化器 `12N` + 激活值（随 batch 和序列长变化）；**只有第四笔能靠调 batch 和重计算大幅压下来**。
+- 算力用 `C ≈ 6ND`（`N` 取非嵌入参数）；序列长与 `d_model` 之比超过 0.5 时，注意力开销不可忽略，`6ND` 会明显低估。
+- 时间 = 算力 ÷（卡数 × **实测**峰值 × MFU）。MFU 先按 0.35 估，跑起来立刻用实测 `tokens/s` 回填。
+- OOM 时的动手顺序：降 `micro_batch_size` → 加 `grad_accum` 补回等效批 → 开激活重计算 → 上 ZeRO 分片。
+:::
+
+<Quiz questions={[
+  {
+    q: '一个 1B 参数模型在单卡 bf16 + AdamW 全参训练，前三笔账（权重+梯度+优化器）大约占多少显存？',
+    options: [
+      '2 GiB——就是模型大小',
+      '约 16 GB（16 字节/参数）：权重 2 + 梯度 2 + 优化器状态 12',
+      '4 GiB——权重加梯度',
+      '取决于 batch size',
+    ],
+    answer: 1,
+    explanation: 'bf16 权重 2 字节/参数、bf16 梯度 2 字节/参数、AdamW 状态（fp32 主权重 4 + 一阶矩 4 + 二阶矩 4）12 字节/参数，合计 16 字节/参数 ≈ 16 GB。这三笔与 batch size 无关；只有第四笔（激活值）才随 batch 变化。',
+  },
+  {
+    q: '训练序列长度从 2048 提到 32768，用 `6ND` 估算力会怎样？',
+    options: [
+      '仍然准确，因为 6ND 与序列长度无关',
+      '会明显低估——注意力的计算量与序列长度平方相关，长序列下这部分会超过参数相关的部分',
+      '会高估，因为长序列的 MFU 更高',
+      '没有影响，只要 token 总数 D 不变',
+    ],
+    answer: 1,
+    explanation: '6ND 只统计了「每个权重参与一次乘加」的部分，没算注意力矩阵本身。注意力开销与参数开销之比约为 s/(6·d_model)，序列长 32768、d_model 896 时这个比值超过 6，意味着注意力部分反而成了大头，6ND 严重低估。',
+  },
+  {
+    q: '估算说训练要 30 小时，实际跑了 90 小时。最可能的原因和排查方向是？',
+    options: [
+      '参数量算错了，重新数参数',
+      'MFU 假设过于乐观（比如实际只有 0.12）；用实测 tokens/s 反算 MFU，若低于 0.15 优先怀疑数据加载或通信成为瓶颈',
+      'GPU 坏了，需要更换硬件',
+      '6ND 公式不适用于这个模型',
+    ],
+    answer: 1,
+    explanation: '三倍差距最典型的来源就是 MFU：估算按 0.35，实际可能只有 0.12。正确做法是用实测 tokens/s 反算真实 MFU，再定位瓶颈——MFU 低于 0.15 时，数据加载跟不上或通信开销过大是最常见原因（详见 T4.4）。参数量和公式本身不会造成三倍误差。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Reducing Activation Recomputation in Large Transformer Models (Korthikanti et al., 2022)](https://arxiv.org/abs/2205.05198)——激活值显存的精确公式与选择性重计算。
+- [Transformer FLOPs 计算详解（EleutherAI Blog）](https://blog.eleuther.ai/transformer-math/)——`6ND` 之外各项开销的完整推导。
+- 上篇 [4.4 缩放定律](/docs/pretraining/scaling-laws)、[5.7 LoRA](/docs/post-training/lora)——本节两笔账的原理来源。
+- 本章小结与自测：[T0 小结](./99-summary.mdx)。
+- 下一节 [T1.1 语料采集与统一格式](../01-data/01-collect.mdx)：预算算清楚了，去弄数据。

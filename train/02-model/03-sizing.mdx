@@ -1,0 +1,324 @@
+---
+sidebar_position: 3
+title: T2.3 参数量、FLOPs 与配置表
+description: 宽还是深、头多还是头大、FFN 多宽——把「模型多大」这个模糊问题变成一张能直接用的配置表。
+---
+
+# T2.3 参数量、FLOPs 与配置表
+
+模型写完了，现在要回答一个很实际的问题：**`n_layer` 填 24 还是 32？`d_model` 填 896 还是 1024？**
+
+这些数不是随便取的。它们之间有约束（`d_model` 必须能被 `n_head` 整除）、有经验规律（`head_dim` 保持 64~128）、有权衡（宽的好并行，深的表达力强）。这一节把它们整理成可执行的规则和三份可以直接用的配置。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 定目标参数量<br/>由预算倒推（T0.3）"] --> B["2. 定深宽比<br/>查经验曲线"]
+    B --> C["3. 定 head_dim<br/>反推 n_head"]
+    C --> D["4. 定 ffn_hidden<br/>8/3 × d_model 对齐"]
+    D --> E["5. 精确计数<br/>逐模块加起来"]
+    E --> F{"和目标差 5% 内？"}
+    F -->|否| B
+    F -->|是| G["6. 算 FLOPs 与时间<br/>回填 T0.3 的预算表"]
+    G --> H["7. 写进 configs/"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 从算力/时间预算倒推该做多大 | 目标参数量 |
+| 2 | 按经验曲线定层数与宽度的比例 | `n_layer`、`d_model` |
+| 3 | 由 `head_dim` 反推头数 | `n_head`、`n_kv_head` |
+| 4 | 按 8/3 规则定前馈层宽度 | `ffn_hidden` |
+| 5 | 逐模块精确计数并核对 | 实际参数量 |
+| 6 | 算训练总 FLOPs 与预计耗时 | 更新的预算表 |
+| 7 | 固化为配置文件 | `configs/*.yaml` |
+
+## 🧭 方法论
+
+### 参数量藏在哪里
+
+先看清参数的分布，才知道该动哪个旋钮。以本课 base 档为例：
+
+| 部位 | 公式（每层） | 本课数值 | 占比 |
+| --- | --- | --- | --- |
+| 注意力 Q/O | `2 × d² ` | 1.60M | 8.6% |
+| 注意力 K/V（GQA） | `2 × d × (n_kv × head_dim)` | 0.23M | 1.2% |
+| 前馈 SwiGLU | `3 × d × ffn_hidden` | 13.07M | **70.2%** |
+| RMSNorm × 2 | `2 × d` | 0.002M | 0.01% |
+| **每层合计** | | **14.9M** | |
+| 24 层合计 | | 357M | 70.7% |
+| 词嵌入（绑定） | `V × d` | 57.3M | 11.3% |
+| **总计** | | **约 415M** | |
+
+两个结论：
+
+1. **前馈层是参数大头**（70%）。想调参数量，`ffn_hidden` 是最直接的旋钮。
+2. **注意力的参数其实很少**，但它的**算力**占比远高于参数占比（因为有 `T×T` 的注意力矩阵）。所以「参数量」和「算力」不是一回事。
+
+### 宽还是深：经验曲线
+
+给定参数量，层数和宽度怎么分配？2020 年之后的经验规律是 `d_model ≈ 64 × n_layer` 左右（在 0.1B~10B 区间大致成立）：
+
+| 参数量 | 常见 `n_layer` | 常见 `d_model` | 比值 |
+| --- | --- | --- | --- |
+| 0.05B | 8 ~ 12 | 384 ~ 512 | 43 ~ 48 |
+| 0.5B | 24 | 896 ~ 1024 | 37 ~ 43 |
+| 1.5B | 28 | 1536 | 55 |
+| 7B | 32 | 4096 | 128 |
+| 70B | 80 | 8192 | 102 |
+
+判断规则：
+
+- **偏深**（层多宽小）：表达力略强，但**训练更慢**（层间串行）、流水线并行时段数多、更易出梯度问题。
+- **偏宽**（宽大层少）：矩阵更大更适合 GPU、并行更容易，但同参数下效果略差。
+- **实践中偏宽一点更划算**，因为训练速度的收益通常大于那一点点质量差异。
+- 深宽比在合理区间内（比值 30~130），**差异远小于数据质量的影响**——不要在这上面纠结太久。
+
+### `head_dim` 定在 64 或 128
+
+这条几乎是硬规则：
+
+- **小于 64**：每个头能表达的信息太少，实测掉点。
+- **大于 128**：收益递减，且许多高效注意力实现针对 64/128 做了优化。
+- 所以：先定 `head_dim`（小模型 64，大模型 128），再算 `n_head = d_model / head_dim`。
+
+本课 base 档 `d_model=896`、`head_dim=64` → `n_head=14`。
+
+### 词表占比检查
+
+小模型必做的一步：`V × d / N` 不该超过 20%。超了就该考虑降词表或开权重绑定（见 [T1.4](../01-data/04-tokenizer.mdx)）。
+
+## 💻 核心代码
+
+流程第 5、6 步。这个脚本是 [T0.3](../00-kickoff/03-budget.mdx) 那个的精确版本，逐模块计数：
+
+```python
+# scripts/sizing.py —— 精确参数量与 FLOPs 计算
+from dataclasses import dataclass
+
+@dataclass
+class Arch:
+    n_layer: int; d_model: int; n_head: int; n_kv_head: int
+    ffn_hidden: int; vocab_size: int; seq_len: int; tie: bool = True
+
+    @property
+    def head_dim(self): return self.d_model // self.n_head
+
+def count(a: Arch) -> dict:
+    d, hd = a.d_model, a.head_dim
+    attn_qo = 2 * d * d                               # W_q, W_o 是满的
+    attn_kv = 2 * d * (a.n_kv_head * hd)              # GQA：K、V 按组数缩小
+    ffn     = 3 * d * a.ffn_hidden                    # SwiGLU 三个矩阵
+    norms   = 2 * d                                    # 两个 RMSNorm 的 weight
+    per_layer = attn_qo + attn_kv + ffn + norms
+
+    non_embed = a.n_layer * per_layer + d             # 加最终的 ln_f
+    embed = a.vocab_size * d * (1 if a.tie else 2)
+    return dict(per_layer=per_layer, attn=a.n_layer*(attn_qo+attn_kv),
+                ffn=a.n_layer*ffn, non_embed=non_embed,
+                embed=embed, total=non_embed + embed)
+
+def flops_per_token(a: Arch) -> dict:
+    """6ND 只算了参数相关部分，这里把注意力矩阵的开销也加上（见 T0.3 DeepDive）"""
+    n = count(a)["non_embed"]
+    param_flops = 6 * n
+    # 注意力矩阵：QK^T 和 AV 各一次，前向 2 次反向 4 次
+    attn_flops = 6 * 2 * a.n_layer * a.d_model * a.seq_len
+    return dict(param=param_flops, attn=attn_flops, total=param_flops + attn_flops,
+                attn_share=attn_flops / (param_flops + attn_flops))
+
+def report(name: str, a: Arch, tokens: float, n_gpu: int, tflops: float, mfu: float = 0.35):
+    c, f = count(a), flops_per_token(a)
+    total = f["total"] * tokens
+    hours = total / (n_gpu * tflops * 1e12 * mfu) / 3600
+    print(f"\n=== {name} ===")
+    print(f"参数量  总 {c['total']/1e6:.1f}M | 非嵌入 {c['non_embed']/1e6:.1f}M "
+          f"| 嵌入 {c['embed']/1e6:.1f}M（占 {c['embed']/c['total']:.1%}）")
+    print(f"        注意力 {c['attn']/1e6:.1f}M | 前馈 {c['ffn']/1e6:.1f}M "
+          f"（前馈占非嵌入 {c['ffn']/c['non_embed']:.1%}）")
+    print(f"算力    {f['total']:.1f} FLOPs/token（注意力占 {f['attn_share']:.1%}）"
+          f" | 总 {total:.2e}")
+    print(f"时间    {n_gpu} 卡 × {tflops} TFLOP/s × MFU {mfu} → {hours:.1f} 小时"
+          f"（{hours/24:.1f} 天）")
+
+if __name__ == "__main__":
+    NANO = Arch(8, 384, 6, 6, 1024, 32000, 512)
+    BASE = Arch(24, 896, 14, 2, 4864, 64000, 2048)
+    SCALE = Arch(32, 4096, 32, 8, 11008, 128000, 4096, tie=False)
+
+    report("nano",  NANO,  1e9,   1,  160, 0.25)
+    report("base",  BASE,  30e9,  8,  280, 0.35)
+    report("scale", SCALE, 1.5e12, 64, 700, 0.40)
+```
+
+配套的搜索工具——**给定目标参数量，自动列出满足所有约束的配置**：
+
+```python
+# scripts/search_arch.py —— 在约束下搜索合法架构
+def search(target_params: float, vocab=64000, tol=0.05, head_dim=64):
+    """约束：d_model 能被 head_dim 整除、ffn≈8/3·d 对齐 128、深宽比在经验区间内"""
+    out = []
+    for n_layer in range(8, 49, 2):
+        for n_head in range(4, 65, 2):
+            d = n_head * head_dim
+            ratio = d / n_layer
+            if not (30 <= ratio <= 140):              # 深宽比经验区间
+                continue
+            ffn = 128 * round(int(8 * d / 3) / 128)
+            n_kv = max(1, n_head // 8) if n_head >= 8 else n_head
+            a = Arch(n_layer, d, n_head, n_kv, ffn, vocab, 2048)
+            total = count(a)["total"]
+            if abs(total - target_params) / target_params < tol:
+                out.append((total, a, count(a)["embed"] / total))
+    for total, a, emb_share in sorted(out, key=lambda x: abs(x[0] - target_params)):
+        flag = "⚠️ 嵌入占比过高" if emb_share > 0.20 else ""
+        print(f"{total/1e6:>7.1f}M  L={a.n_layer:<3} d={a.d_model:<5} "
+              f"H={a.n_head:<3} ffn={a.ffn_hidden:<6} 嵌入{emb_share:>5.1%} {flag}")
+```
+
+<ScalingCalculator />
+
+用它做一次决策练习：把参数量设成 0.5B，看 Chinchilla 建议的训练 token 数；再把参数量翻倍到 1B，看算力需求涨了几倍（答案是 4 倍——参数和数据同时翻倍，`6ND` 里两项都翻）。**这条平方关系就是「模型规模每上一个台阶，成本涨一个数量级」的来源。**
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `d_model` | 隐藏维度 | 384 ~ 8192，**取 `head_dim` 的整数倍** | 参数量约与它平方成正比；调大最直接地增加模型容量 | 定规模时的主旋钮 |
+| `n_layer` | 层数 | 8 ~ 80 | 参数量线性增长；层多训练更慢（串行） | 与 `d_model` 配合保持深宽比 30~140 |
+| `head_dim` | 每头维度 | **64（小模型）/ 128（大模型）** | 小于 64 掉点，大于 128 收益递减 | 几乎不用动 |
+| `n_head` | 头数 | `d_model / head_dim` | 由前两项决定，不独立 | 不单独调 |
+| `n_kv_head` | GQA 组数 | `n_head/4` ~ `n_head/8`，至少 1 | 调小 → KV 缓存省、质量略降 | 推理成本敏感时调小 |
+| `ffn_hidden` | 前馈宽度 | `8/3 × d_model` 对齐 128 | **参数量的 70% 在这里**，最有效的微调旋钮 | 想精确对齐目标参数量时 |
+| `vocab_size` | 词表 | 由 T1.4 定 | 影响嵌入占比 | 已定死 |
+| `tie_embeddings` | 权重绑定 | 嵌入占比大于 15% 时 `True` | 关掉多一份 `V×d` | 小模型必开 |
+| `seq_len` | 训练序列长 | 512 ~ 4096 | 影响注意力算力占比与激活显存 | 长上下文见 T5.2 |
+
+**三档完整配置**（可直接复制进 `configs/`）：
+
+| 参数 | nano | base（miniqwen-0.5b） | scale（7B 参考） |
+| --- | --- | --- | --- |
+| `n_layer` | 8 | 24 | 32 |
+| `d_model` | 384 | 896 | 4096 |
+| `n_head` | 6 | 14 | 32 |
+| `head_dim` | 64 | 64 | 128 |
+| `n_kv_head` | 6（不用 GQA） | 2 | 8 |
+| `ffn_hidden` | 1024 | 4864 | 11008 |
+| `vocab_size` | 32000 | 64000 | 128000 |
+| `seq_len` | 512 | 2048 | 4096 |
+| `tie_embeddings` | true | true | false |
+| **参数量（总）** | ~48M | ~415M | ~7.0B |
+| **非嵌入参数** | ~36M | ~358M | ~6.5B |
+| 嵌入占比 | 25% | 14% | 7% |
+| 训练 token | 1B | 30B | 1.5T |
+| 注意力算力占比 | 15% | 32% | 26% |
+
+:::caution 常见坑
+- **现象**：按 `6ND` 估的时间和实际差了 40%。**原因**：忘了注意力矩阵的开销。**怎么办**：用本节的 `flops_per_token` 而不是裸的 `6ND`——base 档的注意力占了 32% 的算力，忽略它必然低估。
+- **现象**：配置里 `d_model=1000`，`n_head=8`，报形状错误。**原因**：`1000/8=125`，不是 64 的倍数，且许多算子对非对齐维度有性能惩罚。**怎么办**：**永远让 `d_model = n_head × head_dim`，且 `head_dim` 取 64 或 128**。
+- **现象**：小模型（0.1B）的效果差得离谱。**原因**：检查一下嵌入占比——如果词表用了 128k 而 `d_model` 只有 512，嵌入会占掉 60% 以上的参数，真正用于计算的层只剩很少。**怎么办**：小模型配小词表（见 T1.4），并开权重绑定。
+- **现象**：把层数从 24 加到 48 想提升效果，结果训练变慢一倍、效果反而不如加宽。**原因**：深宽比失衡（`d_model/n_layer` 只有 19），而且层数增加会带来梯度传播和并行效率的问题。**怎么办**：深宽比保持 30~140；同样的参数预算，**偏宽通常更划算**。
+- **现象**：`ffn_hidden` 设成了 `4 × d_model`（沿用 GELU 时代的习惯）。**原因**：换 SwiGLU 后忘了改。**怎么办**：见 [T2.2](./02-modern-parts.mdx)——SwiGLU 要用 `8/3 × d_model`。
+:::
+
+<DeepDive title="精确的参数量与 FLOPs 公式，以及深宽比的经验证据">
+
+**完整的参数量公式**（Pre-Norm + SwiGLU + GQA + 权重绑定）：
+
+$$
+N = L \cdot \left( \underbrace{2d^2}_{W_q, W_o} + \underbrace{2 d \cdot n_{kv} d_h}_{W_k, W_v} + \underbrace{3 d \cdot h_{\text{ffn}}}_{\text{SwiGLU}} + \underbrace{2d}_{\text{RMSNorm}} \right) + d + V d
+$$
+
+把 $h_{\text{ffn}} = \frac{8}{3}d$、$n_{kv} d_h = d/g$（$g$ 为 GQA 压缩比）代入并忽略小项：
+
+$$
+N \approx L d^2 \left( 2 + \frac{2}{g} + 8 \right) + Vd
+$$
+
+$g = 7$（本课）时括号内约 10.3，所以 $N \approx 10.3 L d^2 + Vd$。这个「约 10~12 倍 $Ld^2$」的经验值对现代架构普遍成立，可以用来快速心算。
+
+**每 token 的 FLOPs（含注意力）：**
+
+$$
+F \approx \underbrace{6N_{\text{non-embed}}}_{\text{参数相关}} + \underbrace{12 L d s}_{\text{注意力矩阵}}
+$$
+
+第二项的来源：$QK^\top$ 需要 $2 \cdot s \cdot d$ FLOPs/token（对每个 query 位置，与 $s$ 个 key 各做 $d$ 维点积），$\text{softmax} \cdot V$ 同样 $2sd$，合计前向 $4Lds$；反向是前向的 2 倍，总计 $12Lds$。
+
+**注意力占比** $\frac{12Lds}{6N + 12Lds}$。代入 $N \approx 10.3Ld^2$：
+
+$$
+\text{占比} \approx \frac{2s}{10.3d + 2s}
+$$
+
+| 配置 | $s/d$ | 注意力占比 |
+| --- | --- | --- |
+| nano（512 / 384） | 1.33 | 20% |
+| base（2048 / 896） | 2.29 | 31% |
+| scale（4096 / 4096） | 1.0 | 16% |
+| 长上下文（32768 / 896） | 36.6 | **88%** |
+
+最后一行解释了 [T5.2](../05-midtrain/02-long-context.mdx) 的核心难点：**长上下文训练的算力几乎全花在注意力上**，模型参数变得无关紧要。这也是为什么长上下文扩展要单独作为一个阶段、用少量数据做，而不是从头就用长序列训。
+
+**深宽比的经验证据。** Kaplan 等人（2020）的消融发现：在参数量固定的前提下，深宽比在相当宽的范围内（大约 $d/L$ 从 20 到 200）对最终 loss 的影响都小于 1%，远小于数据质量和训练 token 数的影响。所以这个参数**不值得花时间精调**，选一个落在经验区间的值即可。
+
+真正需要注意的是**极端情况**：
+
+- $d/L < 20$（过深过窄）：训练不稳定、并行效率低、梯度传播路径长。
+- $d/L > 300$（过宽过浅）：模型的「组合深度」不足，复杂推理任务上表现差。
+
+**一个实践中的额外约束：张量并行整除性。** 如果打算做张量并行（[T4.2](../04-scaling/02-3d-parallel.mdx)），`n_head` 和 `ffn_hidden` 都必须能被并行度整除。所以 `n_head=14` 这个数在 TP=2 时可以（14/2=7），TP=4 时就不行了。设计大模型配置时，**`n_head` 最好取 2 的幂或至少含多个因子 2**——本课 base 档是单机 8 卡纯数据并行，所以 14 无妨。
+
+</DeepDive>
+
+:::tip 本节要点
+- 参数量的 70% 在前馈层，所以 `ffn_hidden` 是最有效的规模微调旋钮；快速心算公式是 `N ≈ 10~12 × n_layer × d_model²`。
+- `head_dim` 固定 64（小模型）或 128（大模型），`n_head` 由 `d_model / head_dim` 反推——不要独立调头数。
+- 深宽比在 30~140 之间时对效果的影响小于 1%，**不值得纠结**；但要避开极端值。
+- 估算力**必须把注意力项加上**：base 档注意力占 32% 算力，32k 长上下文时占 88%——裸 `6ND` 在长序列下完全失效。
+:::
+
+<Quiz questions={[
+  {
+    q: '你想把 0.5B 模型的参数量精确调到 0.6B，最有效的单个旋钮是？',
+    options: [
+      '增加 n_head',
+      '调大 ffn_hidden——前馈层占了非嵌入参数的约 70%，改它对总量的影响最直接',
+      '增加词表大小',
+      '增加 seq_len',
+    ],
+    answer: 1,
+    explanation: '参数分布上前馈层占 70%，注意力只占约 10%，所以 ffn_hidden 是最灵敏的旋钮。n_head 在 head_dim 固定时由 d_model 决定，不能独立调。词表会改变嵌入占比（对小模型是副作用）。seq_len 完全不影响参数量，只影响激活显存和算力。',
+  },
+  {
+    q: '把 base 档的训练序列长度从 2048 提到 32768，注意力在总算力中的占比大约变成？',
+    options: [
+      '基本不变，仍在 30% 左右',
+      '从约 31% 涨到约 88%——注意力开销与序列长成正比而参数开销不变，长序列下算力几乎全花在注意力上',
+      '下降，因为长序列的并行效率更高',
+      '涨到 50% 左右',
+    ],
+    answer: 1,
+    explanation: '注意力占比约为 2s/(10.3d + 2s)。d=896 时，s=2048 给出约 31%，s=32768 给出约 88%。这正是长上下文训练必须单独作为一个阶段、只用少量数据做的原因——如果从头就用 32k 序列训，绝大部分算力都花在注意力上而不是学知识。',
+  },
+  {
+    q: '关于深宽比（d_model / n_layer）的选择，下面哪个说法最准确？',
+    options: [
+      '越深越好，深度决定表达力',
+      '越宽越好，宽的矩阵 GPU 效率高',
+      '在 30~140 的经验区间内影响小于 1%，不值得精调；但要避开极端值（过深过窄训练不稳，过宽过浅推理能力弱）',
+      '必须严格等于 64',
+    ],
+    answer: 2,
+    explanation: 'Kaplan 等人的消融显示，参数量固定时深宽比在很宽的范围内对 loss 的影响都小于 1%，远小于数据质量的影响。所以选一个落在经验区间的值即可，把时间花在数据上更值。极端值确实有问题：过深过窄训练不稳定且并行效率低，过宽过浅在复杂推理上表现差。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Scaling Laws for Neural Language Models (Kaplan et al., 2020)](https://arxiv.org/abs/2001.08361)——深宽比、参数量与 loss 关系的系统消融。
+- [Transformer Math 101 (EleutherAI)](https://blog.eleuther.ai/transformer-math/)——参数量与 FLOPs 的完整推导，本节公式的来源。
+- 上篇 [4.4 缩放定律](/docs/pretraining/scaling-laws)——规模选择的原理背景。
+- 本章小结与自测：[T2 小结](./99-summary.mdx)。
+- 下一节 [T3.1 数据加载](../03-pretrain-loop/01-dataloader.mdx)：模型和数据都齐了，把它们接起来。

@@ -1,0 +1,384 @@
+---
+sidebar_position: 4
+title: T4.4 训练监控与事故处置
+description: 该盯的六个指标、六种异常曲线的诊断表、loss spike 与 NaN 的标准处置流程。
+---
+
+# T4.4 训练监控与事故处置
+
+长训练最怕的不是崩溃——崩溃有 [T4.3](./03-checkpoint.mdx) 兜着。最怕的是**跑了三天才发现前两天白跑了**。
+
+这一节给一套「训练体检表」：盯哪六个指标、每个指标什么样算健康、看到异常怎么办。核心目标是把「三天后才发现」压缩到「二十分钟内发现」。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 采集六个指标<br/>每 10~50 步"] --> B["2. 上报到面板<br/>wandb / tensorboard"]
+    B --> C["3. 设自动告警<br/>阈值 + 趋势"]
+    C --> D{"指标异常？"}
+    D -->|正常| A
+    D -->|异常| E["4. 查诊断表<br/>定位到具体原因"]
+    E --> F["5. 按处置流程操作<br/>跳过 / 回滚 / 改参数"]
+    F --> G["6. 记录事故<br/>写进训练日志"]
+    G --> A
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 每步或每几步采集关键指标 | 指标流 |
+| 2 | 汇总成可视化面板 | 曲线图 |
+| 3 | 配置阈值告警 | 告警规则 |
+| 4 | 用诊断表把现象映射到原因 | 诊断结论 |
+| 5 | 执行标准处置 | 恢复的训练 |
+| 6 | 记录以便事后复盘 | `TRAINING_LOG.md` |
+
+## 🧭 方法论
+
+### 必看的六个指标
+
+| 指标 | 健康区间 | 说明 |
+| --- | --- | --- |
+| ① `train_loss` | 平滑下降，早期快后期慢 | 最基本的信号 |
+| ② `val_loss`（<Term id="held-out-loss">留出集损失</Term>） | 跟随 train_loss 下降 | 与 train 分叉说明过拟合 |
+| ③ `grad_norm` | **稳定在 `grad_clip` 以下**，偶尔超出 | 最灵敏的早期预警 |
+| ④ `learning_rate` | 与调度曲线完全吻合 | 验证调度器没出错 |
+| ⑤ `tokens_per_sec` / MFU | 稳定，不应有阶梯式下降 | 性能与故障 |
+| ⑥ 显存占用 | 稳定，不应缓慢上涨 | 上涨 = 内存泄漏 |
+
+**其中 ③ `grad_norm` 是最值得盯的**：loss 的变化滞后且平滑，而梯度范数会在事故发生前几十步就开始异动。
+
+### 六种异常曲线的诊断表
+
+| 现象 | 最可能的原因 | 怎么确认 | 处置 |
+| --- | --- | --- | --- |
+| loss 几百步内飙升然后 NaN | 学习率过高 / warmup 太短 | 看 `grad_norm` 是否同时飙升 | 降峰值 lr 一半，加长 warmup，重新开训 |
+| loss 训练中途单次尖峰后自行恢复 | 遇到一批异常数据 | 定位当时的数据批次 | 通常不用管；频繁出现则查数据 |
+| loss 尖峰后**不恢复**，高位徘徊 | 尖峰破坏了模型状态；`beta2` 太大让二阶矩记住了坏梯度 | 看 `grad_norm` 是否长期偏低 | **回滚到尖峰前 checkpoint**，跳过那批数据，降 `beta2` |
+| loss 平缓但不再下降（早期） | 学习率过低 / 数据有问题 | 看 `grad_norm` 是否很小 | 提高 lr；检查数据是否重复或全是同一类 |
+| `val_loss` 上升而 `train_loss` 下降 | 过拟合 | 看两条曲线的分叉点 | 预训练期几乎不会发生；出现说明数据量太小或重复太多 |
+| `tokens_per_sec` 阶梯式下降 | 某张卡降频 / 某个进程慢 / 磁盘变慢 | 看各 rank 的耗时分布 | 查硬件；重启该节点 |
+
+### <Term id="loss-spike">Loss spike</Term> 的标准处置流程
+
+大规模训练里 spike 是常态而非异常。标准的四步处置：
+
+```
+① 判断严不严重
+   峰值 < 2× 当前 loss 且 50 步内恢复 → 忽略，继续跑
+   否则进入 ②
+
+② 回滚
+   加载 spike 之前最近的 checkpoint（这就是 T4.3 存档间隔要密的原因）
+
+③ 跳过肇事数据
+   把数据加载器的位置往后推若干个 batch，绕开那段数据
+
+④ 降低风险
+   峰值 lr 降 20%，或 grad_clip 从 1.0 降到 0.5，或 beta2 从 0.95 降到 0.9
+   然后继续训练
+```
+
+**不要试图「等它自己好」**——严重的 spike 会让模型停留在坏区域很久，浪费的算力远超回滚成本。
+
+### NaN 的定位方法
+
+NaN 一旦出现会污染所有后续计算，所以要**往前找第一个出现 NaN 的地方**：
+
+1. **确认是 loss 还是梯度先 NaN**——loss 先 NaN 说明前向就出了问题（数据有异常值、精度溢出）；梯度先 NaN 说明反向出问题（除零、log(0)）。
+2. **用 hook 逐层检查**（代码见下文），定位到具体的层。
+3. **常见根因**：fp16 溢出（换 bf16）、RMSNorm 的 eps 太小、数据里有异常长的重复序列、学习率过高。
+
+## 💻 核心代码
+
+### 指标采集
+
+```python
+# src/monitor.py —— 六个指标的采集
+import math, time, torch
+
+class Monitor:
+    """★ 关键设计：指标累积在 GPU 张量里，只在上报时 .item() 一次，
+       避免每步都同步 GPU（见 T3.2 的隐藏同步点）。"""
+    def __init__(self, log_interval=20, peak_tflops=280, n_gpu=1, n_params=0):
+        self.log_interval, self.peak, self.n_gpu, self.n_params = (
+            log_interval, peak_tflops, n_gpu, n_params)
+        self.reset()
+
+    def reset(self):
+        self.loss_sum = torch.zeros((), device="cuda")
+        self.gnorm_sum = torch.zeros((), device="cuda")
+        self.tokens = 0
+        self.t0 = time.time()
+        self.n = 0
+
+    def step(self, loss, gnorm, n_tokens):
+        self.loss_sum += loss.detach()          # 不 .item()，留在 GPU 上
+        self.gnorm_sum += gnorm.detach()
+        self.tokens += n_tokens
+        self.n += 1
+
+    def maybe_report(self, step, lr):
+        if self.n < self.log_interval:
+            return None
+        dt = time.time() - self.t0
+        loss = (self.loss_sum / self.n).item()   # 每 log_interval 步才同步一次
+        gnorm = (self.gnorm_sum / self.n).item()
+        tps = self.tokens / dt
+        mfu = 6 * self.n_params * tps / (self.n_gpu * self.peak * 1e12)
+
+        m = dict(step=step, loss=loss, grad_norm=gnorm, lr=lr,
+                 tokens_per_sec=tps, mfu=mfu,
+                 mem_gb=torch.cuda.max_memory_allocated() / 2**30)
+        self.reset()
+        return m
+```
+
+### 自动告警
+
+```python
+# src/alerts.py —— 阈值 + 趋势告警
+from collections import deque
+
+class Alerts:
+    def __init__(self, grad_clip=1.0, window=100):
+        self.hist = deque(maxlen=window)
+        self.grad_clip = grad_clip
+
+    def check(self, m: dict) -> list[str]:
+        warns = []
+        loss, gnorm = m["loss"], m["grad_norm"]
+
+        # ① NaN / Inf —— 最高优先级，应立即停止训练
+        if math.isnan(loss) or math.isinf(loss):
+            warns.append("🚨 loss 是 NaN/Inf，立即停止并回滚")
+
+        # ② loss spike：比最近中位数高 50% 以上
+        if len(self.hist) >= 20:
+            med = sorted(h["loss"] for h in self.hist)[len(self.hist)//2]
+            if loss > med * 1.5:
+                warns.append(f"⚠️ loss spike：{loss:.3f} vs 中位数 {med:.3f}")
+
+        # ③ 梯度范数长期贴顶 —— 说明学习率偏高（见 T3.2）
+        if len(self.hist) >= 50:
+            ratio = sum(h["grad_norm"] >= self.grad_clip * 0.95
+                        for h in self.hist) / len(self.hist)
+            if ratio > 0.8:
+                warns.append(f"⚠️ {ratio:.0%} 的步在被裁剪，考虑降低学习率")
+
+        # ④ 梯度消失
+        if gnorm < 1e-4:
+            warns.append(f"⚠️ grad_norm 极小（{gnorm:.2e}），检查是否有梯度断路")
+
+        # ⑤ 吞吐掉档：比最近中位数低 20%
+        if len(self.hist) >= 20:
+            med_tps = sorted(h["tokens_per_sec"] for h in self.hist)[len(self.hist)//2]
+            if m["tokens_per_sec"] < med_tps * 0.8:
+                warns.append(f"⚠️ 吞吐下降：{m['tokens_per_sec']:,.0f} vs {med_tps:,.0f}")
+
+        # ⑥ 显存缓涨 —— 内存泄漏的信号
+        if len(self.hist) >= 100 and m["mem_gb"] > self.hist[0]["mem_gb"] * 1.1:
+            warns.append("⚠️ 显存持续上涨，可能有张量被意外保留（检查是否漏了 detach）")
+
+        self.hist.append(m)
+        return warns
+```
+
+### NaN 定位
+
+```python
+# scripts/debug_nan.py —— 逐层定位 NaN 来源
+import torch
+
+def install_nan_hooks(model):
+    """给每个模块挂钩子，第一个产生 NaN 的层会被立刻报出来。
+       ★ 只在排查时开——钩子有性能开销。"""
+    handles = []
+    def make_hook(name):
+        def hook(module, inp, out):
+            t = out[0] if isinstance(out, tuple) else out
+            if isinstance(t, torch.Tensor) and not torch.isfinite(t).all():
+                n_bad = (~torch.isfinite(t)).sum().item()
+                raise RuntimeError(
+                    f"NaN/Inf 出现在 {name}（{n_bad}/{t.numel()} 个元素）\n"
+                    f"  输入范围: [{inp[0].min():.3e}, {inp[0].max():.3e}]")
+        return hook
+    for name, module in model.named_modules():
+        handles.append(module.register_forward_hook(make_hook(name)))
+    return handles
+
+@torch.no_grad()
+def check_grads(model):
+    """反向之后检查哪些参数的梯度异常"""
+    bad = []
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            bad.append((name, "梯度为 None（可能没参与前向）"))
+        elif not torch.isfinite(p.grad).all():
+            bad.append((name, f"梯度含 NaN/Inf"))
+        elif p.grad.abs().max() > 1e4:
+            bad.append((name, f"梯度过大：{p.grad.abs().max():.2e}"))
+    return bad
+```
+
+### spike 处置
+
+```python
+# scripts/recover_from_spike.py —— 标准处置流程
+def handle_spike(step, loss, hist, ckpt_dir, loader, cfg):
+    """返回处置动作：'continue' / 'skip_data' / 'rollback'"""
+    med = sorted(hist)[len(hist)//2]
+
+    if loss < med * 2.0:                     # ① 轻微，观察即可
+        return "continue"
+
+    if loss < med * 5.0:                     # ② 中度：跳过肇事数据继续
+        print(f"⚠️ 中度 spike（{loss:.2f} vs {med:.2f}），跳过接下来 100 个 batch")
+        for _ in range(100):
+            loader.get_batch(cfg["micro_batch_size"], "cuda")
+        return "skip_data"
+
+    # ③ 严重：回滚 + 跳过 + 降风险
+    print(f"🚨 严重 spike（{loss:.2f}），回滚到上一个 checkpoint")
+    cfg["train"]["peak_lr"] *= 0.8           # 降 20% 学习率
+    cfg["train"]["grad_clip"] = 0.5          # 收紧裁剪
+    cfg["optim"]["betas"] = (0.9, 0.9)       # 让二阶矩更快忘掉坏梯度（见 T3.4）
+    return "rollback"
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `log_interval` | 指标上报间隔 | 20 ~ 50 步 | 太密 → `.item()` 同步拖慢训练；太疏 → 发现问题晚 | 调试期设 1 |
+| spike 阈值 | 判定为尖峰的倍数 | 中位数的 1.5× | 太低 → 误报；太高 → 漏报 | 曲线本身波动大时调高 |
+| 裁剪贴顶比例阈值 | 触发「lr 偏高」告警 | 80% | — | 一般不动 |
+| 吞吐下降阈值 | 触发性能告警 | 中位数的 80% | — | 集群不稳时放宽 |
+| `grad_norm` 下限 | 梯度消失告警 | `1e-4` | — | 一般不动 |
+| 显存增长阈值 | 内存泄漏告警 | 首次记录的 110% | — | 一般不动 |
+| NaN hook | 是否逐层检查 | 平时 `False` | 开启慢 10%~20% | **只在排查时开** |
+
+**指标健康区间速查**（0.5B 模型预训练，2026 年）：
+
+| 指标 | 训练早期（前 5%） | 训练中期 | 训练末期 |
+| --- | --- | --- | --- |
+| `train_loss` | 11 → 4.5 | 4.5 → 2.8 | 2.8 → 2.5 |
+| `grad_norm` | 0.5 ~ 2.0（波动大） | 0.2 ~ 0.6 | 0.1 ~ 0.4 |
+| `val_loss - train_loss` | ±0.05 | ±0.05 | ±0.05（预训练几乎不分叉） |
+| MFU | 逐步上升到稳定值 | 0.35 ~ 0.45 | 同左 |
+| 显存 | 前 100 步涨到峰值后**恒定** | 恒定 | 恒定 |
+
+**三档配方**：
+
+| | nano | base | scale |
+| --- | --- | --- | --- |
+| 监控工具 | 打印日志 + tensorboard | wandb / tensorboard | wandb + 集群监控（GPU 温度、ECC 错误） |
+| `log_interval` | 20 | 20 | 10（大规模需要更细的粒度） |
+| 告警方式 | 看日志 | 邮件 / 消息推送 | 自动化处置 + 值班 |
+| 需要额外盯的 | — | 各 rank 耗时是否均衡 | 单卡故障、网络抖动、ECC 错误、温度 |
+| spike 频率预期 | 几乎没有 | 偶尔 | **常态**，需要自动处置 |
+
+:::caution 常见坑
+- **现象**：日志里 loss 正常，但模型效果很差。**原因**：只看了 `train_loss` 没看 `val_loss`。**怎么办**：六个指标一个都不能少。特别是 `val_loss`——它是唯一能反映泛化的指标（[T7.1](../07-eval/01-training-eval.mdx)）。
+- **现象**：开了详细日志之后训练变慢 15%。**原因**：每步 `.item()` 造成 GPU 同步。**怎么办**：像示例代码那样把指标累积在 GPU 张量里，`log_interval` 步才同步一次。
+- **现象**：显存缓慢上涨，几千步后 OOM。**原因**：某个张量被意外保留在计算图里——最常见的是把带梯度的 loss 存进了列表（`losses.append(loss)` 而不是 `loss.item()`）。**怎么办**：所有记录用的张量都要 `.detach()` 或 `.item()`。
+- **现象**：多卡训练时某个 rank 特别慢，拖累全局。**原因**：硬件问题（降频、ECC 错误）或该 rank 承担了额外工作。**怎么办**：记录**每个 rank** 的耗时，不只是 rank 0；找出慢的那张卡后检查温度和功耗。
+- **现象**：spike 之后回滚，又在同一个位置 spike。**原因**：肇事数据还在那里。**怎么办**：回滚之后必须**跳过那段数据**（示例代码的 `skip_data`），并把那批数据记下来事后分析——通常是一段异常的重复文本，说明 [T1.2](../01-data/02-clean.mdx) 的清洗有漏网之鱼。
+- **现象**：MFU 从 0.4 慢慢降到 0.2。**原因**：可能是磁盘缓存失效（数据从热区域移到冷区域）、或者温度升高导致降频。**怎么办**：看 `nvidia-smi` 的时钟频率和温度；检查数据盘的 I/O 等待。
+:::
+
+<DeepDive title="为什么 grad_norm 是最好的预警指标，以及 spike 的成因">
+
+**梯度范数为什么灵敏。** loss 是一个**积分量**——它反映的是模型在整批数据上的平均表现，对单点异常不敏感，且变化被自身的平滑性掩盖。而梯度范数是**导数量**，直接反映「当前这一步参数要被推多远」。
+
+一个直观的对比：模型进入一个陡峭区域时，loss 可能只涨 1%，但梯度范数会涨几倍。所以：
+
+- **loss 变化 → 事后确认**
+- **grad_norm 变化 → 事前预警**
+
+实践中，严重 spike 通常在 grad_norm 上有 20~100 步的提前量。
+
+**loss spike 的三类成因。**
+
+1. **数据异常。** 语料里混进了极端重复的文本（一万个相同字符）、或者格式完全异常的内容。这类 spike 的特征是**可复现**——回到同一批数据还会再来一次。处置就是跳过并回头改清洗规则。
+
+2. **数值不稳定。** 某一层的激活值增长到 bf16 的边缘，或者 softmax 的输入过大导致数值问题。这类的特征是**随训练进行越来越频繁**，而且往往集中在某几层。Chowdhery 等人（2022）在 PaLM 的训练中报告了这类现象，处置办法包括：把注意力 logits 做归一化、在 RMSNorm 里用 fp32、给 embedding 输出加缩放。
+
+3. **优化器状态病态。** 二阶矩 $v$ 在某些参数上变得极小，导致有效步长 $\eta/\sqrt{v}$ 异常大。这是 `beta2=0.999` 更容易出问题的原因（[T3.4](../03-pretrain-loop/04-optimizer.mdx)）——它的长记忆让病态状态持续更久。
+
+**为什么大规模训练的 spike 更频繁。** 三个叠加因素：模型更深（数值误差累积路径更长）、批更大（一批里包含极端样本的概率更高）、训练更久（同样的每步概率乘以更多步数）。所以千亿级模型的训练日志里，spike 是**以天为单位定期出现**的常态事件，团队会有专门的自动处置流程。
+
+**一个有用的辅助指标：参数更新比例。** 定义
+
+$$
+r_\ell = \frac{\|\Delta \theta_\ell\|}{\|\theta_\ell\|}
+$$
+
+即每一步参数变化的相对幅度。健康训练里各层的 $r$ 应该在 $10^{-4} \sim 10^{-3}$ 量级且相对稳定。如果某一层的 $r$ 突然大两个数量级，说明那一层出了问题——这比看全局的 grad_norm 更能定位到具体位置。
+
+**关于内存泄漏的一个具体例子。** 最常见的写法错误：
+
+```python
+losses = []
+for step in ...:
+    loss = model(x, y)
+    losses.append(loss)          # ❌ loss 带着整个计算图，几千步后显存爆
+    # 应该是 losses.append(loss.item()) 或 loss.detach()
+```
+
+`loss` 是计算图的根节点，把它存进列表意味着整个前向的中间激活都无法释放。这个 bug 的特征很明显：**显存线性上涨，且上涨速度与 log 频率无关**。
+
+**事故记录的价值。** 建议维护一个 `TRAINING_LOG.md`，每次异常都记：第几步、什么现象、怎么处置、结果如何。理由有二：一是长训练跨越数周，你会忘记；二是这份记录是 [T8.2](../08-ship/02-serve-and-recipe.mdx) 那份最终配方的重要组成部分——**别人复现你的结果时，需要知道你中途做了什么干预**。
+
+</DeepDive>
+
+:::tip 本节要点
+- 六个必看指标：`train_loss`、`val_loss`、`grad_norm`、`lr`、`tokens/s`(MFU)、显存。其中 **`grad_norm` 提前量最大**，是最好的预警信号。
+- Loss spike 的处置分级：**峰值 < 2× 忽略；< 5× 跳过肇事数据；≥ 5× 回滚 + 跳数据 + 降 lr/收紧裁剪**。不要「等它自己好」。
+- 指标要累积在 GPU 张量里、每 `log_interval` 步才 `.item()` 一次——每步同步会拖慢训练 15%。
+- **显存缓慢上涨 = 内存泄漏**，最常见的原因是把带计算图的 `loss` 存进了列表而没有 `.item()`。
+:::
+
+<Quiz questions={[
+  {
+    q: '为什么 `grad_norm` 比 `loss` 更适合作为训练异常的早期预警？',
+    options: [
+      '因为 grad_norm 计算更快',
+      '因为 loss 是平均量、变化平滑滞后，而 grad_norm 直接反映「这一步参数要被推多远」，进入危险区域时通常提前 20~100 步就有异动',
+      '因为 loss 有噪声而 grad_norm 没有',
+      '因为 grad_norm 与学习率无关',
+    ],
+    answer: 1,
+    explanation: 'loss 是在整批数据上的平均，对局部异常不敏感且变化被自身平滑性掩盖；grad_norm 是导数量，模型进入陡峭区域时它会先涨几倍而 loss 可能只涨 1%。实践中严重 spike 在 grad_norm 上有明显提前量。grad_norm 本身噪声也不小，且与学习率强相关（贴顶意味着 lr 偏高）。',
+  },
+  {
+    q: '训练中出现一次 loss 从 2.8 跳到 15 的尖峰，之后 500 步都在 4~5 徘徊不恢复。最合适的处置是？',
+    options: [
+      '继续训练，等它自己恢复',
+      '回滚到尖峰前的 checkpoint，跳过肇事数据，并降低峰值学习率或收紧梯度裁剪、把 beta2 从 0.95 降到 0.9',
+      '把学习率调大加速恢复',
+      '重新从头开始训练',
+    ],
+    answer: 1,
+    explanation: '峰值超过 5 倍且不恢复属于「严重 spike」：模型已经被推到坏区域，二阶矩也记住了那个巨大梯度。等待只会浪费算力。标准处置是回滚 + 跳过肇事数据（否则会在同一位置再次 spike）+ 降低风险参数。从头重训代价过高且未必避免同样问题。',
+  },
+  {
+    q: '训练显存从 14 GB 缓慢涨到 20 GB 然后 OOM。最可能的代码问题是？',
+    options: [
+      '模型太大',
+      '把带梯度的 loss 张量存进了列表（`losses.append(loss)` 而不是 `.item()`），整个计算图无法释放',
+      '梯度累积次数太多',
+      'batch size 设置过大',
+    ],
+    answer: 1,
+    explanation: '显存「缓慢上涨」而不是一开始就爆，是内存泄漏的特征。最常见的原因就是把 loss（计算图的根节点）存进了容器，导致每一步的中间激活都无法释放。batch size 和梯度累积造成的是恒定的高占用，不会随步数增长。所有用于记录的张量都必须 .item() 或 .detach()。',
+  },
+]} />
+
+## 延伸阅读
+
+- [PaLM (Chowdhery et al., 2022)](https://arxiv.org/abs/2204.02311)——大规模训练中 loss spike 的成因分析与处置经验。
+- [OPT 训练日志](https://github.com/facebookresearch/metaseq/blob/main/projects/OPT/chronicles/OPT175B_Logbook.pdf)——一份公开的真实大模型训练事故记录，值得完整读一遍。
+- 上篇 [4.6 训练稳定性](/docs/pretraining/stability)——loss spike 的原理背景。
+- 本章小结与自测：[T4 小结](./99-summary.mdx)。
+- 下一节 [T5.1 继续预训练](../05-midtrain/01-continued-pretrain.mdx)：不从零训，而是给现成基座灌领域知识。

@@ -36,8 +36,8 @@ const config: Config = {
       {
         hashed: true,
         language: ['zh', 'en'],
-        docsRouteBasePath: ['docs', 'kb', 'agents'],
-        docsDir: ['docs', 'kb', 'agents'],
+        docsRouteBasePath: ['docs', 'kb', 'agents', 'train'],
+        docsDir: ['docs', 'kb', 'agents', 'train'],
       },
     ],
   ],
@@ -62,6 +62,18 @@ const config: Config = {
         path: 'agents',
         routeBasePath: 'agents',
         sidebarPath: './sidebarsAgents.ts',
+        remarkPlugins: [remarkMath],
+        rehypePlugins: [rehypeKatex],
+        editUrl: 'https://github.com/zky001/llm-training-guide/edit/main/',
+      },
+    ],
+    [
+      '@docusaurus/plugin-content-docs',
+      {
+        id: 'train',
+        path: 'train',
+        routeBasePath: 'train',
+        sidebarPath: './sidebarsTrain.ts',
         remarkPlugins: [remarkMath],
         rehypePlugins: [rehypeKatex],
         editUrl: 'https://github.com/zky001/llm-training-guide/edit/main/',
@@ -95,7 +107,7 @@ const config: Config = {
     announcementBar: {
       id: 'wip',
       content:
-        '🎉 三部曲全部完稿（27 章 · 52 个交互实验）· 🔴 新增「真实模式」：中篇语义搜索与 RAG 全流程可填自己的模型服务真跑。欢迎 <a target="_blank" rel="noopener noreferrer" href="https://github.com/zky001/llm-training-guide">Star ⭐ 与参与共建</a>！',
+        '🎉 三部曲全部完稿 · 🛠️ 新增<b>实战篇《从 0 训一个大模型》</b>：31 节课，从环境搭建一路训到部署，每节都有流程、方法论、核心代码与参数配置表。欢迎 <a target="_blank" rel="noopener noreferrer" href="https://github.com/zky001/llm-training-guide">Star ⭐ 与参与共建</a>！',
       isCloseable: true,
     },
     navbar: {
@@ -120,6 +132,13 @@ const config: Config = {
           position: 'left',
           label: '🤖 下篇 · 智能体',
         },
+        {
+          type: 'docSidebar',
+          sidebarId: 'trainSidebar',
+          docsPluginId: 'train',
+          position: 'left',
+          label: '🛠️ 实战篇 · 训练营',
+        },
         {to: '/docs/appendix/glossary', label: '术语表', position: 'left'},
         {
           href: 'https://github.com/zky001/llm-training-guide',
@@ -141,6 +160,7 @@ const config: Config = {
             {label: '第 3 章 · Transformer 架构', to: '/docs/transformer'},
             {label: '中篇 · 给 AI 接上你的知识（RAG）', to: '/kb/intro'},
             {label: '下篇 · 智能体是怎么工作的', to: '/agents/intro'},
+            {label: '实战篇 · 从 0 训一个大模型', to: '/train/intro'},
           ],
         },
         {

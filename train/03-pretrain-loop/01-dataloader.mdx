@@ -1,0 +1,317 @@
+---
+sidebar_position: 1
+title: T3.1 数据加载：落盘、打包与 memmap
+description: 把 JSONL 变成一个 uint16 大文件，用内存映射零拷贝取样——预训练数据加载的标准姿势与多源采样。
+---
+
+# T3.1 数据加载：落盘、打包与 memmap
+
+数据洗干净了（T1），模型写好了（T2）。现在要把它们接起来，第一步是**把文本变成模型能直接吃的整数张量**。
+
+这一步看似简单，实际有三个陷阱：
+
+- 每个 step 现场分词——GPU 会有一半时间在等 CPU；
+- 每条样本补白到定长——三分之一的算力算在补白上；
+- 数据全读进内存——30B token 的语料没有哪台机器装得下。
+
+标准解法是同一套：**离线分词、拼接<Term id="packing">打包</Term>、二进制落盘、<Term id="memmap">内存映射</Term>读取**。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["data/clean/*.jsonl"] --> B["1. 离线分词<br/>多进程并行"]
+    B --> C["2. 每篇后加 EOS<br/>文档边界标记"]
+    C --> D["3. 首尾相接拼成长流"]
+    D --> E["4. 写成 uint16 二进制<br/>train.bin / val.bin"]
+    E --> F["5. memmap 打开<br/>不进内存"]
+    F --> G["6. 随机取 block_size+1<br/>切成 x 和 y"]
+    G --> H["(B, T) 的整数张量"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 用 T1.4 的分词器把文本转成 id | token 序列 |
+| 2 | 每篇文档末尾加 `<\|endoftext\|>` | 带边界的序列 |
+| 3 | 所有文档首尾相接，不补白 | 一条超长 token 流 |
+| 4 | 按 uint16 写成扁平二进制 | `train.bin`（30B token ≈ 60GB） |
+| 5 | `np.memmap` 打开，按需读页 | 零内存占用的数组视图 |
+| 6 | 随机起点切 `block_size+1` 个 token，错位得到输入和标签 | 训练 batch |
+
+## 🧭 方法论
+
+### 为什么要打包而不是补白
+
+一批文档长短不一，传统做法是补白到最长的那条。但预训练语料的长度分布极不均匀（几十字的问答和几万字的长文混在一起），补白会浪费大量算力。
+
+打包的做法是**把所有文档首尾相接成一条无限长的流，然后按 `block_size` 切段**。每个训练样本都是满的，零浪费。
+
+| | 补白（padding） | 打包（packing） |
+| --- | --- | --- |
+| 算力利用 | 50%~70%（取决于长度分布） | ~100% |
+| 实现复杂度 | 需要 attention mask | 更简单（每条都定长） |
+| 副作用 | 无 | 一个样本里可能横跨多篇文档 |
+
+那个副作用要不要处理？见下一小节。
+
+### 跨文档注意力：管还是不管
+
+打包之后，一个 2048 长的样本里可能装着 3 篇不相干的文档。默认情况下，第 3 篇的 token 能「看到」第 1 篇的内容——这在语义上是错的。
+
+三种处理方式：
+
+| 做法 | 实现 | 代价 | 什么时候用 |
+| --- | --- | --- | --- |
+| **不管** | 什么都不做，靠 EOS token 让模型自己学会「换台」 | 零 | **预训练默认**——文档数以亿计，串味的影响被平均掉了 |
+| 文档级遮罩 | 构造块对角的 attention mask | 需要变长注意力实现，慢 5%~15% | 序列很长、单序列内文档数少时 |
+| 不跨文档 | 一个样本只放一篇，短的补白 | 回到补白的浪费 | SFT 阶段（见 [T6.1](../06-posttrain/01-sft-data.mdx)） |
+
+**判断规则：预训练用「不管」，SFT 用「文档级遮罩或不跨文档」。** 原因是 SFT 数据量小（几万条），一次串味的影响远大于预训练时的亿分之一。
+
+### dtype 选 uint16 还是 uint32
+
+`train.bin` 的每个 token 存几个字节，直接决定文件大小和读取带宽：
+
+- 词表 ≤ 65535 → **`uint16`**（2 字节）
+- 词表 > 65535 → `uint32`（4 字节）
+
+本课 `vocab_size=64000`，正好卡在 uint16 之内——**这也是选 64000 而不是 70000 的一个隐藏原因**。30B token 用 uint16 是 60GB，用 uint32 就是 120GB，读取带宽也翻倍。
+
+### 多源采样：按配比抽，不是按顺序读
+
+如果把五个数据源的 bin 文件首尾拼起来顺序读，模型会先看 3 亿个网页 token，再看 1 亿个代码 token——这是**课程学习**，而且是没设计过的那种，会造成灾难性遗忘。
+
+正确做法是：**每个源各存一个 bin，每次取 batch 时按配比随机选源**。
+
+## 💻 核心代码
+
+流程第 1~4 步，离线分词并落盘。**这一步跑一次就够，之后训练多少遍都不用重跑**：
+
+```python
+# scripts/prepare_data.py —— JSONL → uint16 二进制
+import json, glob, numpy as np
+from multiprocessing import Pool
+from functools import partial
+from tokenizers import Tokenizer
+from tqdm import tqdm
+
+TOK = Tokenizer.from_file("tokenizer.json")
+EOS_ID = TOK.token_to_id("<|endoftext|>")
+
+def encode_shard(path: str) -> np.ndarray:
+    """一个分片 → 一段 token 流。每篇文档后加 EOS 当作边界标记。"""
+    ids = []
+    for line in open(path, encoding="utf-8"):
+        text = json.loads(line)["text"]
+        ids.extend(TOK.encode(text).ids)
+        ids.append(EOS_ID)                       # 文档分隔符，让模型学会「一篇结束了」
+    return np.array(ids, dtype=np.uint16)        # 词表 ≤ 65535 时才能用 uint16
+
+def build(source: str, out_dir="data/tokens", n_proc=32, val_ratio=0.001):
+    shards = sorted(glob.glob(f"data/clean/{source}-*.jsonl"))
+    # 先算总量，才能一次性分配好文件（避免边写边扩容）
+    with Pool(n_proc) as pool:
+        arrs = list(tqdm(pool.imap(encode_shard, shards), total=len(shards)))
+
+    all_tokens = np.concatenate(arrs)
+    n_val = int(len(all_tokens) * val_ratio)
+    # 留出集从「末尾」切：训练集里绝不能出现它（见 T7.1）
+    val, train = all_tokens[-n_val:], all_tokens[:-n_val]
+
+    for name, arr in (("train", train), ("val", val)):
+        path = f"{out_dir}/{source}.{name}.bin"
+        arr.tofile(path)                          # 扁平二进制，没有任何头部
+        print(f"{path}: {len(arr):,} tokens ({len(arr)*2/2**30:.2f} GiB)")
+
+    # 元信息单独存，加载时要用（dtype 和长度必须对得上，否则读出来全是乱码）
+    json.dump({"dtype": "uint16", "vocab_size": TOK.get_vocab_size(),
+               "train_tokens": len(train), "val_tokens": len(val)},
+              open(f"{out_dir}/{source}.meta.json", "w"))
+```
+
+流程第 5、6 步，memmap 读取。**这段代码是训练循环每一步都会调用的，性能敏感**：
+
+```python
+# src/data/loader.py —— 内存映射 + 按配比多源采样
+import json, numpy as np, torch
+
+class BinDataset:
+    """memmap 的关键：np.memmap 不把文件读进内存，
+       只在真正访问某个下标时由操作系统按页加载——所以 60GB 文件占 0 内存。"""
+    def __init__(self, path: str, block_size: int, dtype=np.uint16):
+        self.data = np.memmap(path, dtype=dtype, mode="r")
+        self.block_size = block_size
+        self.n = len(self.data)
+
+    def get_batch(self, batch_size: int, rng: np.random.Generator, device="cuda"):
+        # 随机起点：每个 step 取的都是语料里的随机片段，天然乱序，不需要 shuffle 整个数据集
+        ix = rng.integers(0, self.n - self.block_size - 1, size=batch_size)
+        # +1 是为了错位：x 取 [i, i+T)，y 取 [i+1, i+T+1)
+        batch = np.stack([self.data[i:i + self.block_size + 1] for i in ix])
+        t = torch.from_numpy(batch.astype(np.int64))
+        x, y = t[:, :-1], t[:, 1:]
+        if device.startswith("cuda"):
+            # pin_memory + non_blocking：让 CPU→GPU 拷贝和计算重叠
+            x = x.pin_memory().to(device, non_blocking=True)
+            y = y.pin_memory().to(device, non_blocking=True)
+        return x, y
+
+
+class MixtureLoader:
+    """多源按配比采样。每个 batch 独立掷骰子选源——保证整个训练过程中配比稳定。"""
+    def __init__(self, sources: dict[str, float], token_dir: str,
+                 block_size: int, split="train", seed=1337):
+        self.names = list(sources)
+        self.weights = np.array([sources[n] for n in self.names], dtype=np.float64)
+        self.weights /= self.weights.sum()
+        self.sets = {n: BinDataset(f"{token_dir}/{n}.{split}.bin", block_size)
+                     for n in self.names}
+        self.rng = np.random.default_rng(seed)
+
+    def get_batch(self, batch_size: int, device="cuda"):
+        # 按配比把这一批切给各个源（比逐条抽更高效，且配比更精确）
+        counts = self.rng.multinomial(batch_size, self.weights)
+        xs, ys = [], []
+        for name, c in zip(self.names, counts):
+            if c == 0:
+                continue
+            x, y = self.sets[name].get_batch(int(c), self.rng, device)
+            xs.append(x); ys.append(y)
+        return torch.cat(xs), torch.cat(ys)
+
+    def state_dict(self):
+        """断点续训要恢复随机状态，否则 resume 后会重复看同一批数据（见 T4.3）"""
+        return {"rng": self.rng.bit_generator.state}
+
+    def load_state_dict(self, sd):
+        self.rng.bit_generator.state = sd["rng"]
+```
+
+一个必须做的自检——**验证数据没读错**：
+
+```python
+# tests/test_loader.py
+def test_loader(tokenizer, loader):
+    x, y = loader.get_batch(4, device="cpu")
+    assert x.shape == y.shape == (4, 2048)
+    # ① 错位检查：y 应该正好是 x 往后挪一位
+    assert (x[0, 1:] == y[0, :-1]).all(), "标签没有正确错位！"
+    # ② 肉眼检查：解码出来必须是通顺的文本，不是乱码
+    print(repr(tokenizer.decode(x[0, :100].tolist())))
+    # ③ 分布检查：token id 应该分布在整个词表上，不该集中在小范围
+    print(f"id 范围 [{x.min()}, {x.max()}]，词表 {tokenizer.get_vocab_size()}")
+```
+
+<PackingDemo />
+
+用这个实验看清打包省下了什么：把文档长度分布调成「长短混杂」，对比补白和打包的算力利用率——你会看到补白模式下大片格子是空的，那些空格子都在消耗真金白银的 GPU 时间。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `block_size` | 每条样本的 token 数 | 2048（预训练）/ 4096~8192 | 调大 → 激活显存涨、注意力算力平方涨；模型能学到更长依赖 | 与模型 `block_size` 保持一致 |
+| `dtype` | 二进制存储类型 | 词表 ≤ 65535 用 `uint16` | 用 uint32 → 文件和读带宽翻倍 | 词表超 65535 时被迫改 |
+| `val_ratio` | 留出集比例 | 0.001 ~ 0.01 | 太小 → 评测噪声大；太大 → 浪费训练数据 | 留出集至少 500 万 token |
+| 采样权重 | 各源配比 | 见 [T1.1](../01-data/01-collect.mdx) | 改配比直接改变模型能力分布 | 退火阶段会改（[T3.3](./03-lr-schedule.mdx)） |
+| `n_proc`（预处理） | 分词并行进程数 | CPU 核数 × 0.8 | 太多 → 内存爆；太少 → 预处理成瓶颈 | 按机器配 |
+| `pin_memory` | 锁页内存 | `True` | 关掉 → CPU 到 GPU 拷贝无法与计算重叠 | 几乎总该开 |
+| 跨文档遮罩 | 是否隔断不同文档 | 预训练 `False` | 开启慢 5%~15% | SFT 阶段开 |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale |
+| --- | --- | --- | --- |
+| `block_size` | 512 | 2048 | 4096 |
+| 总 token | 1B | 30B | 1.5T |
+| `train.bin` 大小 | 2 GB | 60 GB | 3 TB |
+| 存储介质 | 任意 SSD | **本地 NVMe SSD** | 分布式文件系统 + 本地缓存 |
+| 预处理耗时 | 10 分钟 | 2~4 小时（32 进程） | 1~2 天（集群） |
+| 每源单独 bin | 不必（1~2 个源） | **必须**（5 个源按配比采样） | 必须，且分片存储 |
+| 留出集 | 100 万 token | 3000 万 token | 1 亿 token |
+
+:::caution 常见坑
+- **现象**：GPU 利用率只有 30%~50%，`nvidia-smi` 显示时高时低。**原因**：数据加载成了瓶颈。**怎么办**：确认三件事——bin 文件在**本地 NVMe** 而不是网络盘；开了 `pin_memory` 和 `non_blocking`；`get_batch` 里没有在做分词等重活。memmap 读随机位置对机械硬盘是灾难，对 NVMe 才友好。
+- **现象**：解码出来的文本是乱码。**原因**：`dtype` 对不上（用 uint32 写、uint16 读，或反过来）。**怎么办**：`meta.json` 里存 dtype 并在加载时断言；**永远不要硬编码 dtype**。
+- **现象**：留出集的 loss 异常低。**原因**：留出集的内容出现在训练集里了。**怎么办**：留出集要从**文档级别**切开（整篇文档留出），而不是从 token 流里随机挖一段——后者会让同一篇文档的前后文分别出现在两边。
+- **现象**：训练几万步后 loss 曲线出现周期性的锯齿。**原因**：数据没有真正随机，某个源被顺序读了。**怎么办**：本节的随机起点采样天然乱序；如果自己实现了顺序遍历，务必打乱。
+- **现象**：断点续训后 loss 突然下降。**原因**：resume 后重新从头采样，模型又看了一遍已经学过的数据。**怎么办**：保存并恢复采样器的随机状态（代码里的 `state_dict`），详见 [T4.3](../04-scaling/03-checkpoint.mdx)。
+- **现象**：预处理时内存爆掉。**原因**：`np.concatenate` 把所有 token 一次性拼在内存里。**怎么办**：大规模时改成流式写入——每个分片处理完直接 `append` 到文件末尾，不要在内存里合并。
+:::
+
+<DeepDive title="memmap 为什么不占内存，以及打包的隐性代价">
+
+**memmap 的原理。** `np.memmap` 建立的是**虚拟内存到文件的映射**，不做任何实际读取。当代码访问 `data[12345]` 时，CPU 发现这一页不在物理内存里，触发缺页中断，操作系统才从磁盘读入那 4KB（一页）。
+
+三个推论：
+
+1. **内存占用取决于访问模式**，不是文件大小。随机访问 60GB 文件、每次读 2048 个 token（4KB），常驻内存只有页缓存那部分。
+2. **操作系统的页缓存会自动帮你缓存热数据**。训练久了，常访问的区域会留在内存里，越跑越快。
+3. **对机械硬盘是灾难。** 随机页访问在 HDD 上是寻道地狱。**bin 文件必须放本地 NVMe SSD**——这是训练吞吐的硬性前提，网络存储同样不行。
+
+**为什么每个样本要多取 1 个 token。** 语言模型的训练目标是「用前 $t$ 个 token 预测第 $t+1$ 个」。所以取 `block_size + 1` 个连续 token，输入是前 `block_size` 个，标签是后 `block_size` 个——正好错开一位。这个错位是训练正确性的关键，[T2.1](../02-model/01-minimal-gpt.mdx) 的「过拟合单批」测试就是在验证它。
+
+**随机起点采样 vs 完整遍历。** 本节的做法是每步随机取起点，这意味着：
+
+- **不保证每个 token 都被看到恰好一次**——有些片段可能被看两遍，有些一遍都没看到。
+- 但在 30B token、每步 1M token、共 3 万步的规模下，未被采到的比例约为 $e^{-1} \approx 37\%$……
+
+这个数字听起来很吓人，实际上**在预训练里完全可以接受**，原因是：训练总 token 数（`步数 × 每步 token`）通常设计成等于或超过语料总量的 1~4 倍（[T1.1](../01-data/01-collect.mdx) 讲的重复次数），此时覆盖率会迅速接近 1。如果你的训练量恰好等于语料量一遍，想要精确遍历，就要改成「打乱下标后顺序遍历」的方式——代价是需要维护一个巨大的下标数组和恢复位置的逻辑。
+
+**判断规则**：训练 token 数 ≥ 语料量的 1.5 倍时用随机起点（简单、天然乱序、易恢复）；恰好一遍时用打乱遍历。
+
+**打包的隐性代价：位置偏置。** 打包让每个样本的第一个 token 总是落在某篇文档的中间（随机起点），这其实是好事——模型不会形成「序列开头一定是文档开头」的错误关联。但反过来，如果你用「一篇文档一个样本 + 补白」的方式训练，模型会强烈依赖「位置 0 = 文档开始」这个信号，在推理时遇到长上下文续写就容易出问题。这是打包的一个少被提及的额外好处。
+
+**关于 EOS。** 每篇文档后加 `<|endoftext|>` 的作用是给模型一个「这篇结束了」的信号。即使不做跨文档遮罩，模型也能学会在看到 EOS 之后「重置注意力」——2019 年 GPT-2 起就是这么做的，实践证明足够有效。但要注意：**推理时如果 prompt 里意外混进了 EOS，模型可能会认为前文无关而胡乱续写**，这是一类真实的线上事故。
+
+</DeepDive>
+
+:::tip 本节要点
+- 离线分词 + 打包 + uint16 二进制 + memmap 是预训练数据加载的标准四件套；**bin 文件必须放本地 NVMe SSD**，网络盘或机械盘会让 GPU 空转。
+- 词表 ≤ 65535 才能用 uint16，文件和读带宽直接减半——这是 [T1.4](../01-data/04-tokenizer.mdx) 选 64000 词表的隐藏理由之一。
+- 预训练不必处理跨文档注意力（靠 EOS 就够），但 SFT 阶段必须处理。
+- 多源要各存一个 bin **按配比随机采样**，绝不能把几个源顺序拼起来读——那是没设计过的课程学习。
+:::
+
+<Quiz questions={[
+  {
+    q: '为什么 `train.bin` 必须放在本地 NVMe SSD 而不是网络存储或机械硬盘？',
+    options: [
+      '因为文件太大，网络存储放不下',
+      '因为 memmap 是随机页访问模式——每步从 60GB 文件的随机位置读几 KB，机械硬盘的寻道和网络存储的延迟都会让 GPU 长时间空等',
+      '因为 NVMe 支持更大的文件',
+      '因为网络存储不支持 memmap',
+    ],
+    answer: 1,
+    explanation: 'memmap 的访问模式是随机小块读取，这正是机械硬盘（寻道慢）和网络存储（每次访问都有网络往返延迟）最不擅长的。表现出来就是 GPU 利用率忽高忽低。文件大小和 memmap 兼容性都不是主要问题。',
+  },
+  {
+    q: '预训练时把多篇文档打包进同一个 2048 长的样本，不做跨文档注意力遮罩。这样做的合理性在于？',
+    options: [
+      '因为注意力本来就不会跨文档',
+      '因为文档数以亿计，偶尔的「串味」被平均掉了，而 EOS token 已经给了模型足够的边界信号；SFT 数据量小则必须处理',
+      '因为遮罩会导致 loss 计算错误',
+      '因为跨文档信息交流其实有帮助',
+    ],
+    answer: 1,
+    explanation: '预训练的规模是关键：亿级文档下单次串味的影响可以忽略，而 EOS 让模型学会「换台」。SFT 只有几万条数据，一次串味的相对影响大几个数量级，所以必须做文档级遮罩或干脆不跨文档。注意力默认确实会跨文档看（这就是问题所在），遮罩也不会破坏 loss 计算。',
+  },
+  {
+    q: '断点续训后 loss 突然下降了一截，最可能的原因是？',
+    options: [
+      '学习率调度器状态没恢复，学习率变小了',
+      '数据采样器的随机状态没恢复，模型又重新看了一遍已经学过的数据',
+      '模型权重加载错了',
+      '这是正常现象，不用管',
+    ],
+    answer: 1,
+    explanation: '采样器状态丢失后，随机数生成器从头开始，会重新采到训练早期看过的片段。模型对见过的数据 loss 天然更低，于是曲线出现「假性下降」。学习率状态丢失通常表现为 loss 变差或曲线形状不对，而不是下降。这也是为什么 checkpoint 必须保存数据加载器状态（见 T4.3）。',
+  },
+]} />
+
+## 延伸阅读
+
+- [numpy.memmap 文档](https://numpy.org/doc/stable/reference/generated/numpy.memmap.html)——内存映射的官方说明。
+- [nanoGPT 的 prepare.py](https://github.com/karpathy/nanoGPT/blob/master/data/openwebtext/prepare.py)——本节落盘方案的直接来源。
+- 上篇 [4.3 训练目标](/docs/pretraining/objective)——打包与下一词预测的原理背景。
+- 下一节 [T3.2 训练主循环](./02-train-loop.mdx)：数据能取了，把训练跑起来。

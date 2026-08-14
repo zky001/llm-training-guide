@@ -1,0 +1,360 @@
+---
+sidebar_position: 5
+title: T3.5 混合精度、重计算与 FlashAttention
+description: 三招把显存砍到三分之一、吞吐提到两倍——开启顺序、各自代价、组合效果的完整对照表。
+---
+
+# T3.5 混合精度、重计算与 FlashAttention
+
+到这里训练已经能跑了，但大概率是这样的：显存刚好卡在边缘，MFU 只有 0.15，跑完要一个月。
+
+这一节讲三个几乎是「必开」的优化。它们的共同点是：**不改变模型的数学定义**（或改变极小），只改变计算和存储的方式。所以可以放心开，不需要重新调超参。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["基线：fp32 + 朴素注意力"] --> B["① 换高效注意力<br/>SDPA / FlashAttention"]
+    B --> C["② 开混合精度<br/>bf16 autocast"]
+    C --> D["③ 视需要开重计算<br/>activation checkpointing"]
+    D --> E["④ 可选：torch.compile"]
+    E --> F["每一步都重测<br/>显存 + tokens/s + MFU"]
+```
+
+| 步骤 | 干什么 | 显存收益 | 速度收益 | 代价 |
+| --- | --- | --- | --- | --- |
+| ① 高效注意力 | 不物化 `T×T` 矩阵 | **大**（长序列时决定性） | 1.5~3× | 无（数学等价） |
+| ② bf16 混合精度 | 权重梯度用 16 位 | 约 50%（权重+梯度部分） | 1.5~2× | 数值精度略降 |
+| ③ 激活重计算 | 前向不留中间结果 | **约 70%**（激活部分） | **-25%~-35%** | 计算变多 |
+| ④ `torch.compile` | 算子融合 | 小 | 1.1~1.3× | 编译时间、调试变难 |
+
+**开启顺序很重要：①② 先开（纯赚），③ 只在显存不够时开（要付出速度）。**
+
+## 🧭 方法论
+
+### 为什么顺序是这个
+
+- **① 高效注意力先开**：它是纯赚的（数学完全等价、又快又省显存），而且它省下的显存会影响你后面还需不需要开重计算。
+- **② bf16 紧随其后**：同样接近纯赚，且它决定了后面所有显存估算的基数。
+- **③ 重计算最后**：它是唯一要付出速度代价的。**只在前两招开完还是 OOM 时才开。**
+
+常见的错误是一上来就把三个全开，然后疑惑为什么训练这么慢——其实前两招开完显存就够了，第三招纯属自找麻烦。
+
+### bf16 vs fp16：为什么 2026 年只用 bf16
+
+| | fp16 | <Term id="bf16">bf16</Term> |
+| --- | --- | --- |
+| 指数位 | 5 位 | **8 位（与 fp32 相同）** |
+| 尾数位 | 10 位 | 7 位 |
+| 表示范围 | 约 ±65504 | 约 ±3.4e38 |
+| 需要 GradScaler | **是** | 否 |
+| 硬件要求 | 各代 GPU 都有 | Ampere（2020）及以后 |
+
+关键区别在**范围**而不是精度：fp16 的最大值只有 65504，大模型训练里梯度或激活值超过这个数就变成 inf，所以必须用 <Term id="mixed-precision">GradScaler</Term> 把 loss 放大再缩回来——一套额外的复杂度和失败模式。bf16 的范围和 fp32 一样宽，永远不会溢出，代价只是精度低一点，而深度学习对这点精度完全不敏感。
+
+**判断规则：卡支持 bf16（Ampere 及以后）就用 bf16，不要用 fp16。** 老卡（如 Turing）只能用 fp16 + GradScaler。
+
+### 混合精度到底「混」的是什么
+
+不是所有计算都降精度。标准做法是：
+
+| 部位 | 精度 | 为什么 |
+| --- | --- | --- |
+| 矩阵乘（占 95% 计算量） | bf16 | 快，且对精度不敏感 |
+| 归一化、softmax 的内部累加 | **fp32** | 平方和/指数和容易溢出或丢精度 |
+| loss 计算 | fp32 | 数值范围大 |
+| 优化器状态和主权重 | **fp32** | 参数更新量常常极小，bf16 存不住 |
+
+最后一条是重点：**混合精度不是「什么都用 16 位」**。优化器里始终有一份 fp32 的主权重，这就是 [T0.3](../00-kickoff/03-budget.mdx) 显存账里那 12 字节/参数的一部分。`torch.autocast` 帮你自动处理前三条，第四条由优化器负责。
+
+### <Term id="activation-checkpointing">激活重计算</Term>：时间换空间
+
+前向时每层都要保存中间结果给反向用。重计算的做法是：**只保存每层的输入，反向传播到该层时再重新做一次前向**。
+
+- 省下的显存：约 70%~80% 的激活值。
+- 付出的计算：多一次前向，约 +33% FLOPs（前向 2N，原本总共 6N，现在 8N）。
+- 实际速度损失：25%~35%（比 33% 略好，因为重算的前向不需要保存东西，访存更少）。
+
+**选择性重计算**是更好的折中：只对「算得快但占显存多」的部分重计算（比如注意力的 softmax 输出），保留「算得慢」的部分。PyTorch 和主流框架都支持，能做到省 60% 显存只慢 10%。
+
+### FlashAttention 省的到底是什么
+
+朴素注意力要显式构造 `(B, H, T, T)` 的注意力矩阵。`B=8, H=14, T=2048` 时这个矩阵有 4.7 亿个元素，bf16 下每层就是 **0.9 GB**——24 层就是 21 GB，比模型本身大一个数量级。
+
+<Term id="flash-attention">FlashAttention</Term> 的做法是**分块计算，永远不把完整矩阵写进显存**：把 Q、K、V 切成小块，在 GPU 的片上高速缓存里算完一块的部分结果，用在线 softmax 累积起来。数学完全等价，但显存从 `O(T²)` 降到 `O(T)`。
+
+**这不只是优化，是长序列训练的必要条件**——没有它，2048 以上的序列长度基本训不动。
+
+:::caution 这个类比在哪里不准确
+把重计算说成「时间换空间」是对的，但容易让人以为代价是线性的、可预测的。实际上重计算的开销**高度依赖于重算的是什么**：重算一个 MLP（纯矩阵乘）代价接近理论值 33%；重算注意力（访存密集）可能更贵。这就是「选择性重计算」比「全量重计算」划算得多的原因。
+
+另一个偏差：FlashAttention 常被说成「用速度换显存」或反过来——**它两样都赚，没有取舍**。它快是因为减少了显存读写（注意力是访存瓶颈而非算力瓶颈），省显存是同一个原因的副产品。这在优化里很罕见，所以不必犹豫。
+:::
+
+## 💻 核心代码
+
+### ① + ② 混合精度与高效注意力
+
+```python
+# src/train_utils.py —— 精度上下文
+import torch
+
+def make_amp_context(precision: str = "bf16"):
+    """返回 (autocast 上下文, GradScaler)。bf16 不需要 scaler。"""
+    if precision == "bf16":
+        assert torch.cuda.is_bf16_supported(), "这张卡不支持 bf16，请用 fp16"
+        return torch.autocast("cuda", dtype=torch.bfloat16), None
+    if precision == "fp16":
+        # fp16 范围只到 65504，梯度容易下溢成 0，必须靠 scaler 放大
+        return torch.autocast("cuda", dtype=torch.float16), torch.amp.GradScaler("cuda")
+    return torch.autocast("cuda", enabled=False), None    # fp32：只在调试时用
+```
+
+fp16 路径下主循环要多两步（bf16 不需要）：
+
+```python
+# fp16 专用：scaler 的正确用法
+with amp_ctx:
+    _, loss = model(x, targets=y)
+    loss = loss / accum
+scaler.scale(loss).backward()          # ① 放大 loss 再反向，防止梯度下溢
+
+# ...累积完之后：
+scaler.unscale_(optimizer)             # ② 裁剪之前必须先还原！否则裁的是放大后的梯度
+torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+scaler.step(optimizer)                 # 内部会检查 inf/nan，有则跳过这一步
+scaler.update()                        # 动态调整放大倍数
+optimizer.zero_grad(set_to_none=True)
+```
+
+注意力后端的选择与验证：
+
+```python
+# src/attention.py —— 显式选择注意力实现
+import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
+
+def attention(q, k, v, is_causal=True):
+    """PyTorch 2.x 的 SDPA 会自动挑最优后端。
+       想确认它真的用了 Flash，可以用 sdpa_kernel 显式限定。"""
+    return torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=is_causal)
+
+def check_flash_available(head_dim=64, dtype=torch.bfloat16):
+    """开训前确认 Flash 后端可用——不可用时会静默退回慢实现，很难发现"""
+    q = torch.randn(2, 8, 1024, head_dim, device="cuda", dtype=dtype)
+    try:
+        with sdpa_kernel(SDPBackend.FLASH_ATTENTION):
+            torch.nn.functional.scaled_dot_product_attention(q, q, q, is_causal=True)
+        print("✅ FlashAttention 后端可用")
+        return True
+    except RuntimeError as e:
+        print(f"⚠️ Flash 后端不可用：{e}")
+        print("   常见原因：head_dim 不是 64/128、用了 fp32、或加了不支持的 attn_mask")
+        return False
+```
+
+### ③ 激活重计算
+
+```python
+# src/model.py —— 给 Block 加重计算开关
+from torch.utils.checkpoint import checkpoint
+
+class GPT(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        # ...省略其余初始化...
+        self.grad_ckpt = cfg.gradient_checkpointing      # 从配置读，方便开关对比
+
+    def forward(self, idx, targets=None):
+        x = self.drop(self.wte(idx))
+        for blk in self.blocks:
+            if self.grad_ckpt and self.training:
+                # use_reentrant=False 是 PyTorch 2.x 推荐的实现，
+                # 兼容性更好且支持更复杂的控制流
+                x = checkpoint(blk, x, use_reentrant=False)
+            else:
+                x = blk(x)
+        # ...省略后续...
+```
+
+选择性重计算（更划算的折中）：
+
+```python
+# 只对 MLP 重计算，注意力保留——MLP 是纯矩阵乘，重算最划算
+class SelectiveBlock(nn.Module):
+    def forward(self, x):
+        x = x + self.attn(self.ln1(x))                    # 注意力不重算（Flash 本来就省）
+        if self.training and self.selective_ckpt:
+            x = x + checkpoint(self.mlp, self.ln2(x), use_reentrant=False)
+        else:
+            x = x + self.mlp(self.ln2(x))
+        return x
+```
+
+### 测量：每改一项都要重测
+
+```python
+# scripts/bench.py —— 显存与吞吐基准测试
+import torch, time
+
+def bench(model, batch_fn, steps=30, warmup=5):
+    """返回峰值显存与吞吐。改任何一个优化开关都跑一遍这个。"""
+    torch.cuda.reset_peak_memory_stats()
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True)
+
+    for i in range(warmup + steps):
+        if i == warmup:                    # 预热之后才开始计时
+            torch.cuda.synchronize(); t0 = time.time(); tokens = 0
+        x, y = batch_fn()
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            _, loss = model(x, targets=y)
+        loss.backward()
+        opt.step(); opt.zero_grad(set_to_none=True)
+        if i >= warmup:
+            tokens += x.numel()
+
+    torch.cuda.synchronize()
+    dt = time.time() - t0
+    peak = torch.cuda.max_memory_allocated() / 2**30
+    print(f"峰值显存 {peak:.2f} GiB | {tokens/dt:,.0f} tok/s")
+    return peak, tokens / dt
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `precision` | 训练数值格式 | **`bf16`** | fp32 慢 2 倍且显存翻倍；fp16 需要 scaler | 卡不支持 bf16 时才用 fp16 |
+| `gradient_checkpointing` | 是否重计算激活 | 显存够就 `False` | 开启省约 70% 激活显存，慢 25%~35% | **只在 OOM 时开** |
+| 重计算粒度 | 全部 / 只 MLP / 每 N 层 | 选择性（只 MLP） | 全量最省显存最慢；选择性省 60% 只慢 10% | 显存差一点点时用选择性 |
+| `attn_impl` | 注意力后端 | 自动（SDPA） | 退回朴素实现会让长序列直接 OOM | 需要自定义 mask 时 |
+| `torch.compile` | 图编译优化 | `True`（正式训练） | 提速 10%~30%，首次编译几分钟 | 调试期关掉 |
+| `PYTORCH_CUDA_ALLOC_CONF` | 显存分配策略 | `expandable_segments:True` | 缓解碎片，OOM 边缘时有效 | 显存卡边缘时设 |
+| `allow_tf32` | fp32 矩阵乘用 TF32 | `True` | 关掉慢 2~3 倍 | 几乎不用关 |
+
+**组合效果对照表**（base 档 0.5B 模型、`micro_bs=8`、`seq=2048`，2026 年 A100-40G 上的量级估算，实际以你的实测为准）：
+
+| 配置 | 峰值显存 | 相对吞吐 | 备注 |
+| --- | --- | --- | --- |
+| fp32 + 朴素注意力 | OOM（>40 GB） | — | 注意力矩阵就要 21 GB |
+| fp32 + Flash | ~28 GB | 1.0× | 勉强能跑 |
+| **bf16 + Flash** | **~14 GB** | **~1.9×** | **推荐起点** |
+| bf16 + Flash + 选择性重计算 | ~9 GB | ~1.7× | 显存差一点时用 |
+| bf16 + Flash + 全量重计算 | ~6 GB | ~1.4× | 显存很紧时用 |
+| bf16 + Flash + compile | ~14 GB | ~2.2× | 正式训练建议开 |
+
+**三档配方**：
+
+| | nano（24GB 单卡） | base（8×40GB） | scale（64×80GB） |
+| --- | --- | --- | --- |
+| `precision` | bf16 | bf16 | bf16 |
+| 注意力 | SDPA 自动 | SDPA / FlashAttention | FlashAttention |
+| 重计算 | 关（显存够） | 关 | **开**（选择性） |
+| `torch.compile` | 开 | 开 | 开 |
+| 预期 MFU | 0.25~0.35 | 0.35~0.45 | 0.35~0.50 |
+
+:::caution 常见坑
+- **现象**：开了 bf16，显存只降了一点点。**原因**：显存大头是激活值和优化器状态，而优化器状态**始终是 fp32**（那 12 字节/参数）。**怎么办**：这是正常的。bf16 主要省的是权重、梯度和激活，优化器状态要靠分片（[T4.1](../04-scaling/01-ddp-fsdp.mdx)）才能省。
+- **现象**：fp16 训练 loss 变 NaN。**原因**：没用 GradScaler，或者用了但在裁剪前忘了 `unscale_`。**怎么办**：按示例代码的顺序写；更好的办法是**换 bf16**，直接消除这一类问题。
+- **现象**：以为在用 FlashAttention，实际 MFU 很低。**原因**：某些条件下 SDPA 会静默退回到慢实现——`head_dim` 不是 64/128、传了自定义 `attn_mask`、用了 fp32、或 dropout 参数不支持。**怎么办**：用示例里的 `check_flash_available()` 显式验证；**这是最容易「以为开了其实没开」的优化**。
+- **现象**：开了重计算，速度慢了一半（远超预期的 30%）。**原因**：可能对每个算子都做了重计算（粒度太细），或者重算的部分是访存密集型。**怎么办**：按 Block 为单位做，或改用选择性重计算只对 MLP 做。
+- **现象**：`torch.compile` 之后每隔一会儿就卡住几秒。**原因**：输入形状变化触发了重编译。**怎么办**：固定 `micro_batch_size` 和 `block_size`；评测时用相同形状，或者对评测函数单独关掉 compile。
+- **现象**：显存明明够，还是 OOM。**原因**：碎片化。**怎么办**：`PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`；如果是在 eval 时 OOM，检查是否忘了 `torch.no_grad()`。
+:::
+
+<DeepDive title="FlashAttention 的在线 softmax，以及重计算的最优策略">
+
+**为什么注意力是访存瓶颈。** GPU 的算力增长远快于显存带宽增长（2026 年的高端卡算力约是十年前的百倍，带宽只有十几倍）。朴素注意力要：写入 `T×T` 矩阵 → 读回来做 softmax → 写回 → 再读回来乘 V。四次全矩阵的显存往返，而中间的计算量并不大。
+
+FlashAttention 把 Q 分成块 $Q_1, \dots, Q_{T_r}$，K、V 分成块 $K_1, \dots, K_{T_c}$，然后：
+
+```
+for i in 1..Tr:
+    加载 Qi 到片上缓存
+    for j in 1..Tc:
+        加载 Kj, Vj
+        算 Sij = Qi Kj^T          # 只有一个小块，放得进缓存
+        用「在线 softmax」更新 Oi   # 不需要看到完整的一行
+    写出 Oi
+```
+
+**在线 softmax** 是关键技巧：softmax 需要知道整行的最大值和求和，看起来必须先算完整行。但可以边算边修正——维护当前的最大值 $m$ 和累加和 $\ell$，来了新块就按新的最大值 $m'$ 重新缩放已有结果：
+
+$$
+\ell' = e^{m - m'}\ell + \sum e^{s - m'}, \qquad O' = \frac{e^{m-m'}\ell}{\ell'}O + \frac{1}{\ell'}\sum e^{s-m'}v
+$$
+
+数学上与标准 softmax 完全等价，但从不需要物化整行。
+
+显存从 $O(T^2)$ 降到 $O(T)$，同时显存往返次数大幅减少——**这就是为什么它同时更快更省，不存在取舍**。
+
+**重计算的最优策略。** 设第 $\ell$ 层保存激活的显存代价 $m_\ell$、重算的时间代价 $t_\ell$。全量重计算是「所有层都重算」，代价 $\sum t_\ell$；不重计算是「都不重算」，显存 $\sum m_\ell$。
+
+最优策略是个背包问题：在显存预算内，优先重算 $m_\ell / t_\ell$ 比值最大的部分（省得多、算得快）。实际中：
+
+| 部位 | 显存占用 | 重算代价 | 比值 |
+| --- | --- | --- | --- |
+| 注意力的 softmax 输出 | 大（$O(T^2)$，但 Flash 已经不存了） | 中 | Flash 之后不必再管 |
+| MLP 的中间激活 | 大（$4d$ 或 $\frac{8}{3}d$ 维） | **低**（纯矩阵乘） | **高，优先重算** |
+| 归一化的输出 | 小 | 极低 | 可重算，收益小 |
+| 残差主干 | 中 | — | 必须保留 |
+
+结论就是「只对 MLP 重计算」这个选择性策略：MLP 占了激活的大头，而它是纯矩阵乘，重算最便宜。Korthikanti 等人（2022）的论文系统分析了这个权衡，给出了「选择性重计算」的完整方案。
+
+**关于 fp8 训练（2024 年起）。** H100 及以后的卡支持 fp8，理论上能再快一倍。但它需要更精细的缩放管理（per-tensor scaling），且对某些层（归一化、softmax）必须保持更高精度。截至 2026 年，fp8 在大规模训练里已有成功案例，但**不建议作为第一次训练的选择**——调试成本高，收益要在超大规模才明显。
+
+**一个容易忽略的显存项：`torch.compile` 的编译缓存和 CUDA graphs。** 开启 compile 后显存会略微上升（几百 MB 到几 GB，取决于图的复杂度）。如果你在显存边缘，开 compile 可能反而 OOM——这时先关掉它，或者降一点 `micro_batch_size`。
+
+</DeepDive>
+
+:::tip 本节要点
+- 开启顺序是 **① 高效注意力 → ② bf16 → ③（只在 OOM 时）重计算**；前两个纯赚，第三个要付 25%~35% 的速度。
+- 卡支持 bf16 就用 bf16：它的**范围**和 fp32 一样宽，不需要 GradScaler，直接消除一整类 fp16 溢出问题。
+- 混合精度不是「全用 16 位」——归一化内部、loss、优化器主权重始终是 fp32，这就是那 12 字节/参数的来源。
+- FlashAttention **同时更快更省显存**，没有取舍；但它会静默退回慢实现，**务必显式验证后端真的启用了**。
+:::
+
+<Quiz questions={[
+  {
+    q: '你的训练 OOM 了。按本节的方法论，应该先做什么？',
+    options: [
+      '立刻开激活重计算',
+      '先确认高效注意力（SDPA/Flash）和 bf16 已经开了——这两项纯赚且省下的显存可能就够了；重计算是最后手段因为它要付 25%~35% 的速度',
+      '直接换更大显存的卡',
+      '把模型改小',
+    ],
+    answer: 1,
+    explanation: '三招的开启顺序按「代价从小到大」：高效注意力和 bf16 几乎不付代价（前者数学等价，后者精度损失可忽略），而且效果显著（长序列下 Flash 能省掉几十 GB 的注意力矩阵）。重计算是唯一要牺牲速度的，应该留到最后。改小模型或换卡是更后面的选项。',
+  },
+  {
+    q: '为什么 bf16 训练不需要 GradScaler 而 fp16 需要？',
+    options: [
+      'bf16 的精度更高',
+      'bf16 的指数位与 fp32 相同（8 位），表示范围到 1e38，梯度不会下溢或上溢；fp16 只有 5 位指数、最大 65504，梯度容易溢出成 inf 或下溢成 0',
+      'GradScaler 只支持 fp16',
+      'bf16 在硬件上有专门的溢出保护',
+    ],
+    answer: 1,
+    explanation: '关键区别是范围而不是精度——bf16 的尾数其实比 fp16 还少 3 位（精度更低）。但它的 8 位指数给了它和 fp32 一样的动态范围，梯度不会溢出，所以不需要「放大 loss 再缩回」的把戏。这消除了 GradScaler 带来的一整类失败模式。',
+  },
+  {
+    q: '你开了 `F.scaled_dot_product_attention`，但 MFU 只有 0.12。最该先检查什么？',
+    options: [
+      '学习率是不是设错了',
+      'Flash 后端是否真的启用了——SDPA 在 head_dim 不是 64/128、传了自定义 attn_mask、或用 fp32 时会静默退回慢实现',
+      '数据加载是不是太慢',
+      '模型是不是太小',
+    ],
+    answer: 1,
+    explanation: '「以为开了其实没开」是这个优化最典型的陷阱：SDPA 不会报错，只是静默选择一个慢后端。用 sdpa_kernel(SDPBackend.FLASH_ATTENTION) 显式限定就能验证。数据加载也是 MFU 低的常见原因（见 T4.4），但既然刚改了注意力配置，先排除这一项更合理。',
+  },
+]} />
+
+## 延伸阅读
+
+- [FlashAttention (Dao et al., 2022)](https://arxiv.org/abs/2205.14135)——在线 softmax 与 IO 感知注意力的原始论文。
+- [Reducing Activation Recomputation (Korthikanti et al., 2022)](https://arxiv.org/abs/2205.05198)——选择性重计算的系统分析。
+- 上篇 [8.1 节相关的 FlashAttention 讨论](/docs/frontier/moe)、[4.6 训练稳定性](/docs/pretraining/stability)——原理背景。
+- 本章小结与自测：[T3 小结](./99-summary.mdx)。
+- 下一节 [T4.1 单机多卡](../04-scaling/01-ddp-fsdp.mdx)：单卡榨干了，该上多卡。

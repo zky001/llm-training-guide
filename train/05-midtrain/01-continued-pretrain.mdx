@@ -1,0 +1,350 @@
+---
+sidebar_position: 1
+title: T5.1 继续预训练：给基座灌领域知识
+description: 拿现成基座接着训——配比怎么定、学习率降多少、怎么测遗忘、要不要扩词表。
+---
+
+# T5.1 继续预训练：给基座灌领域知识
+
+[T0.1](../00-kickoff/01-blueprint.mdx) 的决策树里有一条最常被走到的路：**你有领域数据，但没有从零预训练的预算。**
+
+<Term id="continued-pretraining">继续预训练（CPT）</Term>就是这条路：拿一个开源基座，用你的领域语料接着做下一词预测。成本是从零训的**千分之一量级**，效果在垂直领域上往往更好。
+
+这一节讲清楚它和从零训的四个关键差异，以及那个所有人都会撞上的问题：**学了新的，忘了旧的**。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 选基座<br/>规模 / 许可 / 分词器"] --> B["2. 准备领域数据<br/>T1 章的全套清洗"]
+    B --> C["3. 定配比<br/>领域 : 通用回放"]
+    C --> D["4. 要不要扩词表<br/>看压缩率"]
+    D --> E["5. 低学习率训练<br/>预训练 lr 的 1/10"]
+    E --> F["6. 双向评测<br/>领域提升 + 通用遗忘"]
+    F --> G{"通用能力掉超 5%？"}
+    G -->|是| H["提高回放比例<br/>或降低学习率"]
+    H --> E
+    G -->|否| I["✅ 进入 T6 后训练"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 选一个规模、许可、分词器都合适的基座 | 基座模型 |
+| 2 | 领域语料按 T1 章清洗去重 | 领域 token |
+| 3 | 决定掺多少通用数据「拽住」模型 | 配比表 |
+| 4 | 评估是否需要扩词表 | 决策 + （可选）新词表 |
+| 5 | 用远低于预训练的学习率训练 | CPT 后的基座 |
+| 6 | 同时测领域提升和通用遗忘 | 双向评测报告 |
+
+## 🧭 方法论
+
+### 和从零预训练的四个差异
+
+| | 从零预训练 | 继续预训练 |
+| --- | --- | --- |
+| 学习率 | 3e-4（0.5B） | **降到 1/10 ~ 1/3**（3e-5 ~ 1e-4） |
+| warmup | 总步数的 0.5%~2% | **很短**（几十到几百步）——模型已在好区域 |
+| 数据配比 | 追求覆盖广 | 领域为主 + **回放通用数据防遗忘** |
+| 主要风险 | 训不动、发散 | **<Term id="catastrophic-forgetting">灾难性遗忘</Term>** |
+
+### <Term id="replay-data">回放数据</Term>：防遗忘的核心手段
+
+如果只用领域数据训，模型会在领域上变好、在别的地方变差——这就是灾难性遗忘。缓解办法是**掺入一部分通用语料把模型「拽住」**。
+
+配比的经验起点：
+
+| 领域数据量 | 建议配比（领域 : 通用回放） | 说明 |
+| --- | --- | --- |
+| < 1B token | 1 : 4 | 数据少，遗忘风险高，多拽一点 |
+| 1B ~ 10B token | **1 : 2 ~ 1 : 1** | 最常见的区间 |
+| > 50B token | 2 : 1 | 数据够多，可以更激进 |
+
+判断规则：**从 1:2 起步，跑完测遗忘。通用能力掉超过 5% 就提高回放比例（或降学习率）；掉不到 1% 说明可以更激进，下次调到 1:1。**
+
+回放数据从哪来？理想是基座的原始预训练语料（拿不到），实际用一份高质量的公开通用语料代替就够了——**它的作用是「提醒」而不是「重新教」**。
+
+:::caution 这个类比在哪里不准确
+「拽住」这个说法暗示回放数据像一根绳子，只要拉着就不会跑偏——实际上它只能**减缓**遗忘，不能消除。更准确的图像是：模型在参数空间里往领域方向移动，回放数据给了一个反向的梯度分量，让净位移小一些，但方向仍然在变。
+
+另一个偏差：遗忘不是均匀的。模型可能完全保住了语法和常识，却明显丢失了某类特定能力（比如代码或多语言）。**所以评测必须分项做**，只看一个综合分数会漏掉这种结构性退化。
+:::
+
+### 数据量门槛：太少不如不训
+
+一个反直觉的经验：**领域数据少于约 1 亿 token 时，继续预训练往往不如直接做 SFT。**
+
+原因是继续预训练的目标是「让模型内化领域知识分布」，这需要足够的数据量才能产生稳定的改变；数据太少时，模型学到的更多是噪声，还赔上了通用能力。
+
+| 领域数据量 | 建议做法 |
+| --- | --- |
+| < 1000 万 token | **别做 CPT**，直接 SFT（[T6.2](../06-posttrain/02-sft-train.mdx)）或 RAG（[中篇](/kb/intro)） |
+| 1000 万 ~ 1 亿 | 可以试，但要用很低的学习率和高回放比例 |
+| 1 亿 ~ 10 亿 | **CPT 的甜点区**，收益明显 |
+| > 10 亿 | 收益继续增长，可以降低回放比例 |
+
+### 要不要扩词表
+
+如果领域文本用基座的分词器压缩率很差（比如医学术语、化学式、少数民族语言），扩词表能带来实实在在的效率提升。但代价不小：
+
+| | 不扩词表 | 扩词表 |
+| --- | --- | --- |
+| 实现复杂度 | 零 | 要改 embedding 形状、初始化新 token |
+| 效果风险 | 无 | 新 token 训练不足时反而更差 |
+| 收益 | — | 压缩率提升（省算力）、领域术语表达更好 |
+
+**判断规则：领域文本的压缩率比通用文本差 30% 以上，且领域数据超过 10 亿 token，才值得扩词表。** 否则不扩。
+
+## 💻 核心代码
+
+### 配比与训练配置
+
+```python
+# configs/cpt-medical.yaml —— 继续预训练配置示例
+base_model: Qwen/Qwen2.5-0.5B        # 换成你选的基座
+
+data:
+  mixture:
+    domain_medical: 0.34             # 领域数据
+    general_web:    0.44             # 回放：通用网页
+    general_book:   0.14             # 回放：书籍
+    code:           0.08             # 回放：代码（防止代码能力退化）
+  # 领域 : 通用 = 1 : 2
+
+train:
+  peak_lr: 3.0e-5                    # ★ 预训练用 3e-4，CPT 降到 1/10
+  min_lr:  3.0e-6
+  warmup_steps: 100                  # ★ 很短——模型已经在好区域了
+  max_steps: 5000                    # 按领域数据量算
+  global_batch_tokens: 1048576
+  grad_clip: 1.0
+  precision: bf16
+```
+
+```python
+# scripts/cpt.py —— 继续预训练主流程（与 T3.2 的差异都标出来了）
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+def load_base(name: str, device="cuda"):
+    """★ 加载基座时的三个检查"""
+    tok = AutoTokenizer.from_pretrained(name)
+    model = AutoModelForCausalLM.from_pretrained(
+        name, torch_dtype=torch.bfloat16, attn_implementation="sdpa").to(device)
+
+    # ① 分词器必须和基座配套——用错分词器会让模型看到完全错乱的 id
+    assert model.config.vocab_size >= len(tok), "词表大小对不上"
+    # ② 确认位置编码配置（后面 T5.2 扩上下文要用）
+    print(f"max_position_embeddings = {model.config.max_position_embeddings}")
+    print(f"rope_theta = {getattr(model.config, 'rope_theta', 'N/A')}")
+    # ③ 记录基线：CPT 之前先测一遍通用能力，作为遗忘的对照
+    return model, tok
+
+
+def plan_cpt(domain_tokens: float, replay_ratio: float = 2.0,
+             batch_tokens: int = 1_048_576, epochs: float = 2.0):
+    """由领域数据量推导训练步数与配比"""
+    if domain_tokens < 1e7:
+        print("⚠️ 领域数据不足 1000 万 token，建议直接做 SFT 而不是 CPT")
+    total = domain_tokens * (1 + replay_ratio) * epochs
+    steps = int(total / batch_tokens)
+    print(f"领域 {domain_tokens/1e9:.2f}B + 回放 {domain_tokens*replay_ratio/1e9:.2f}B "
+          f"× {epochs} 轮 = {total/1e9:.2f}B token → {steps:,} 步")
+    return steps
+```
+
+### 扩词表（只在确实需要时做）
+
+```python
+# scripts/extend_vocab.py —— 给基座加领域 token
+import torch
+
+def extend_vocab(model, tokenizer, new_tokens: list[str]):
+    """★ 关键：新 token 的 embedding 不能随机初始化，
+       要用「该词被旧分词器切碎后各片段 embedding 的平均」——
+       这样新 token 一开始就带有近似正确的语义，收敛快得多。"""
+    old_size = model.get_input_embeddings().weight.shape[0]
+    added = tokenizer.add_tokens(new_tokens)
+    if added == 0:
+        print("没有新 token 需要添加"); return model
+
+    with torch.no_grad():
+        old_emb = model.get_input_embeddings().weight.data.clone()
+        model.resize_token_embeddings(len(tokenizer))
+        emb = model.get_input_embeddings().weight.data
+
+        for i, tok_str in enumerate(new_tokens):
+            new_id = old_size + i
+            # 用旧分词器把这个新词切碎，取各片段 embedding 的均值
+            pieces = tokenizer(tok_str, add_special_tokens=False)["input_ids"]
+            pieces = [p for p in pieces if p < old_size]
+            if pieces:
+                emb[new_id] = old_emb[pieces].mean(dim=0)
+            else:
+                emb[new_id] = old_emb.mean(dim=0)      # 兜底：全表均值
+
+    print(f"词表 {old_size} → {len(tokenizer)}（新增 {added} 个）")
+    return model
+```
+
+### 遗忘评测：CPT 唯一不可省的一步
+
+```python
+# scripts/eval_forgetting.py —— 双向评测：领域提升 + 通用遗忘
+def eval_forgetting(base_model, cpt_model, suites: dict):
+    """suites 形如 {'通用-常识': fn, '通用-代码': fn, '通用-数学': fn, '领域': fn}
+       ★ 必须分项测——遗忘往往是结构性的（比如只丢代码能力）"""
+    rows = []
+    for name, eval_fn in suites.items():
+        before, after = eval_fn(base_model), eval_fn(cpt_model)
+        delta = (after - before) / before if before else 0.0
+        rows.append((name, before, after, delta))
+
+    print(f"{'评测项':<14} {'CPT前':>8} {'CPT后':>8} {'变化':>9}")
+    worst = 0.0
+    for name, b, a, d in rows:
+        flag = "🚨" if d < -0.05 else ("⚠️" if d < -0.01 else "")
+        if name.startswith("通用"):
+            worst = min(worst, d)
+        print(f"{name:<14} {b:>8.2f} {a:>8.2f} {d:>8.1%} {flag}")
+
+    if worst < -0.05:
+        print("\n🚨 通用能力下降超过 5%，处置：")
+        print("   ① 提高回放数据比例（1:2 → 1:4）")
+        print("   ② 降低学习率（3e-5 → 1e-5）")
+        print("   ③ 减少训练轮数")
+    return rows
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `peak_lr` | 峰值学习率 | **预训练的 1/10 ~ 1/3**（0.5B 用 3e-5） | 调大 → 学得快但遗忘严重；调小 → 领域提升不明显 | 遗忘超标时第一个降它 |
+| `warmup_steps` | 预热步数 | 50 ~ 300（很短） | 太长 → 浪费；太短影响不大（模型已在好区域） | 几乎不用调 |
+| 回放比例 | 通用 : 领域 | **2 : 1** 起步 | 调高 → 遗忘少但领域提升慢 | 按遗忘评测结果调 |
+| `epochs` | 领域数据看几遍 | 1 ~ 3 | 超过 4 遍收益迅速衰减（[T1.1](../01-data/01-collect.mdx)） | 数据少时可到 3 |
+| 是否扩词表 | — | 默认不扩 | 扩了要多训才能把新 token 训好 | 压缩率差 30% 以上且数据 > 10 亿 token |
+| 遗忘容忍线 | 通用能力允许掉多少 | **5%** | 放宽 → 领域效果好但模型变窄 | 按业务需求定 |
+| 是否冻结部分层 | 只训上层 | 一般不冻结 | 冻结底层能减少遗忘，但领域知识吸收也变差 | 数据极少时可试 |
+
+**三档配方**：
+
+| | 小规模（nano 档验证） | 标准（base） | 大规模 |
+| --- | --- | --- | --- |
+| 基座 | 0.5B 开源模型 | 0.5B~7B 开源模型 | 7B~70B |
+| 领域数据 | 1000 万 token | 5 亿 token | 50 亿 token |
+| 回放比例 | 1 : 4 | 1 : 2 | 2 : 1（领域更多） |
+| `peak_lr` | 1e-5 | 3e-5 | 2e-5 |
+| `epochs` | 2 | 2 | 1 |
+| 总训练量 | 1 亿 token | 30 亿 token | 150 亿 token |
+| 耗时（8×A100，2026 年估算） | 1 小时 | 1 天 | 1~2 周 |
+| 成本量级 | 几十元 | 数千元 | 数万元 |
+
+:::caution 常见坑
+- **现象**：领域效果提升明显，但模型开始不会写代码了。**原因**：回放数据里没有代码。**怎么办**：**回放数据要覆盖你在乎的所有能力维度**——本节配置示例里专门留了 8% 的代码就是这个道理。遗忘是结构性的，分项评测才能发现。
+- **现象**：CPT 之后模型开始胡言乱语。**原因**：学习率太高（用了预训练的 3e-4）。**怎么办**：CPT 的学习率必须降到 1/10 ~ 1/3。这是从零训和继续训最大的参数差异。
+- **现象**：扩了词表之后效果反而更差。**原因**：新 token 的 embedding 随机初始化，且训练量不足以把它们训好。**怎么办**：用「旧分词切片的均值」初始化（示例代码）；且扩词表后至少要训 10 亿 token 以上。**多数情况下不扩更省心。**
+- **现象**：用的分词器和基座不匹配。**原因**：混用了不同来源的 tokenizer。**怎么办**：分词器必须与基座严格配套——这是最容易犯也最容易发现的错（loss 会异常高）。
+- **现象**：领域数据只有 500 万 token，CPT 之后领域没提升、通用还退步了。**原因**：数据量低于门槛。**怎么办**：**少于 1000 万 token 就别做 CPT**，直接 SFT 或用 RAG（[中篇](/kb/intro)）。
+- **现象**：CPT 之后接 SFT，发现 SFT 效果不如直接在原基座上做。**原因**：CPT 让模型的分布偏离了，而 SFT 数据仍是通用格式。**怎么办**：SFT 数据里也要掺入领域样本；或者先评估 CPT 是否真的必要。
+:::
+
+<DeepDive title="灾难性遗忘的机制，以及学习率 rewarming 的取舍">
+
+**遗忘为什么发生。** 神经网络的知识分布式存储在参数里，没有「这块存 A、那块存 B」的隔离。用领域数据训练时，梯度会把参数往「更好地预测领域文本」的方向推——而这个方向与「预测通用文本」的最优方向不一致，于是通用能力下降。
+
+从优化的角度看：模型原本处在通用数据损失函数的一个极小值点，新的梯度把它推离这个点。推得越远（学习率越大、训练越久），通用损失涨得越多。
+
+**为什么回放有效。** 掺入通用数据后，总梯度变成两者的加权和：
+
+$$
+g = \alpha \cdot g_{\text{domain}} + (1-\alpha) \cdot g_{\text{general}}
+$$
+
+$g_{\text{general}}$ 在通用极小值点附近接近零，但一旦模型偏离，它就会变大并把模型拉回来。**回放比例 $1-\alpha$ 越高，这条「橡皮筋」越紧。**
+
+**其它防遗忘手段（及为什么本课不用）：**
+
+| 方法 | 做法 | 为什么不作为首选 |
+| --- | --- | --- |
+| EWC | 给重要参数加二次惩罚 | 需要估计 Fisher 信息矩阵，工程复杂，效果不比回放好 |
+| 冻结底层 | 只训上面几层 | 减少遗忘的同时也减少了领域知识的吸收 |
+| LoRA CPT | 用低秩适配做 CPT | 遗忘确实少，但**低秩假设不适合灌新知识**（[T6.3](../06-posttrain/03-lora-qlora.mdx) 会详谈） |
+| 模型融合 | CPT 后与原模型权重平均 | 简单有效，值得一试；但需要调融合比例 |
+
+**回放数据 + 低学习率是性价比最高的组合**，这也是 2024 年之后的主流做法。
+
+**关于学习率 rewarming 的争议。** 一个自然的问题：CPT 时该不该重新做一次完整的 warmup + cosine？
+
+Ibrahim 等人（2024）的研究给出的结论是：
+
+- **重新 warmup 到较高学习率**，短期内 loss 会跳高（模型被推离原位置），但长期能更好地适应新分布。
+- **不 rewarming、直接用小学习率**，遗忘更少，但领域适应也更慢。
+
+他们的建议是：**数据量大（> 100 亿 token）时值得 rewarming 到接近预训练学习率的水平；数据量小则保持低学习率。** 本课的配置（3e-5，短 warmup）对应的是中小数据量场景。
+
+**扩词表的初始化为什么用「切片均值」。** 新 token「阿司匹林」在旧分词器下会被切成若干片段。这些片段的 embedding 已经编码了相关语义，取平均能给新 token 一个语义上合理的起点。
+
+对比几种初始化的收敛速度（经验观察）：
+
+| 初始化方式 | 相对收敛速度 |
+| --- | --- |
+| 随机（正态 0.02） | 慢，且早期会拖累整体 loss |
+| 全表均值 | 中等 |
+| **切片均值** | **快** |
+
+输出层（`lm_head`）的新行同理处理。如果开了权重绑定（[T1.4](../01-data/04-tokenizer.mdx)），改一处即可。
+
+**一个实践建议：先在 nano 档验证配比。** CPT 的配比、学习率都要试，而每次试一遍完整流程很贵。做法是：用一个更小的基座（0.5B）和 1/10 的数据量跑几个配比方案，看遗忘曲线的相对趋势，再把结论迁移到大模型上。**趋势通常是可迁移的，绝对数值不是。**
+
+</DeepDive>
+
+:::tip 本节要点
+- CPT 与从零训的核心差异：**学习率降到 1/10 ~ 1/3、warmup 极短、必须掺回放数据、主要风险是遗忘**。
+- 回放配比从 **1 : 2**（领域 : 通用）起步，按遗忘评测结果调；**回放数据要覆盖你在乎的每个能力维度**，否则会出现结构性遗忘（比如只丢代码能力）。
+- 领域数据少于约 1000 万 token 时**别做 CPT**——直接 SFT 或 RAG，否则领域没提升还赔上通用能力。
+- 扩词表只在「压缩率差 30% 以上 + 数据超 10 亿 token」时才值得；新 token 用「旧分词切片的 embedding 均值」初始化。
+:::
+
+<Quiz questions={[
+  {
+    q: '你有 800 万 token 的法律领域文本，想让模型掌握法律知识。最合适的做法是？',
+    options: [
+      '做继续预训练，用 1:2 的回放配比',
+      '数据量低于约 1000 万 token 的门槛，CPT 往往领域没提升还赔上通用能力——应该直接做 SFT，或者用 RAG 把文档挂上去',
+      '做继续预训练，但把学习率提高到 3e-4 加快学习',
+      '扩词表加入法律术语后再做 CPT',
+    ],
+    answer: 1,
+    explanation: 'CPT 的目标是让模型内化领域的知识分布，这需要足够数据量才能产生稳定改变。800 万 token 太少，模型学到的更多是噪声，还会因为参数偏移损失通用能力。这个量级更适合 SFT（教行为）或 RAG（外挂知识）。提高学习率只会让遗忘更严重。',
+  },
+  {
+    q: 'CPT 之后领域评测提升 20%，通用常识只掉 1%，但代码能力掉了 30%。最可能的原因是？',
+    options: [
+      '学习率太高',
+      '回放数据里没有代码——遗忘是结构性的，回放数据必须覆盖你在乎的每个能力维度',
+      '领域数据质量有问题',
+      '训练轮数太多',
+    ],
+    answer: 1,
+    explanation: '通用常识只掉 1% 说明整体学习率和训练量是合理的，问题出在特定维度上。回放数据如果只有通用网页和书籍，就无法维持代码能力。这也说明为什么评测必须分项做——只看一个综合分数会把 30% 的代码退化平均掉。',
+  },
+  {
+    q: '为什么 CPT 的 warmup 可以比从零预训练短得多（几百步 vs 几千步）？',
+    options: [
+      '因为 CPT 的总步数更少',
+      '因为模型已经在参数空间的好区域，不像随机初始化那样对大步长敏感；warmup 主要防的是「随机初始化 + Adam 状态未稳」造成的早期失控',
+      '因为 CPT 用的学习率本来就低',
+      '因为回放数据让训练更稳定',
+    ],
+    answer: 1,
+    explanation: 'warmup 存在的两个理由是：随机初始化的模型对大步更新极其敏感、Adam 的二阶矩估计需要若干步才可靠。CPT 从一个训练好的模型出发，第一条完全不成立。总步数少和学习率低是相关因素但不是根本原因——即使训很久，CPT 也不需要长 warmup。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Simple and Scalable Strategies to Continually Pre-train LLMs (Ibrahim et al., 2024)](https://arxiv.org/abs/2403.08763)——学习率 rewarming 与回放比例的系统消融。
+- [Continual Pre-Training of LLMs (Ke et al., 2023)](https://arxiv.org/abs/2302.03241)——领域继续预训练的方法综述。
+- 上篇 [5.9 该选哪种微调](/docs/post-training/peft-choice)——CPT / SFT / LoRA / RAG 的选型对比。
+- 下一节 [T5.2 长上下文扩展](./02-long-context.mdx)：把 2k 窗口撑到 32k。

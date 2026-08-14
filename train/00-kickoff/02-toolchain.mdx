@@ -1,0 +1,275 @@
+---
+sidebar_position: 2
+title: T0.2 环境与工具链
+description: 版本钉死、随机种子固定、五分钟冒烟测试——把「环境问题」这个头号时间黑洞在开工前关掉。
+---
+
+# T0.2 环境与工具链
+
+训练大模型最常见的时间浪费，不是算法调不对，是**环境**：
+
+- 装完 `flash-attn` 报 `undefined symbol`，卡两小时；
+- 同事的脚本在你机器上 loss 是 NaN，代码一模一样；
+- 三个月后想复现自己的结果，发现 `transformers` 升级了，`chat_template` 行为变了。
+
+这三件事的根因是同一个：**没有把版本和随机性钉死**。这一节把它们钉死，并给一个五分钟就能判断「环境是不是好的」的冒烟测试。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 查驱动与 CUDA<br/>nvidia-smi"] --> B["2. 建隔离环境<br/>conda / uv / docker"]
+    B --> C["3. 装 PyTorch<br/>版本对齐 CUDA"]
+    C --> D["4. 装训练依赖<br/>钉死版本号"]
+    D --> E["5. 装可选加速件<br/>flash-attn 等"]
+    E --> F["6. 冒烟测试<br/>五项检查"]
+    F --> G["7. 固定随机种子<br/>建立可复现基线"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 确认驱动版本决定的 CUDA 上限 | 一行版本号 |
+| 2 | 把这个项目和系统 Python 隔离开 | 一个独立环境 |
+| 3~5 | 安装并**锁定**所有依赖版本 | `requirements.txt`（全部带 `==`） |
+| 6 | 验证 GPU、bf16、多卡通信、注意力后端都正常 | `check_env.py` 输出全绿 |
+| 7 | 让两次相同配置的训练产生一样的 loss | `seed_all()` + 基线 loss 值 |
+
+## 🧭 方法论
+
+### 版本钉死的三条规矩
+
+1. **`requirements.txt` 里一律写 `==` 而不是 `>=`。** 训练框架的小版本升级经常带来静默的行为变化（默认注意力实现变了、`chat_template` 渲染变了、优化器默认参数变了），这类变化不报错，只让你的结果对不上。
+2. **PyTorch 的版本由 CUDA 决定，CUDA 的上限由驱动决定。** 顺序是：先 `nvidia-smi` 看驱动支持到哪个 CUDA，再选 PyTorch 的 `cu12x` 构建，最后所有其它包跟着 PyTorch 走。反过来先装包一定会打架。
+3. **把版本清单和 checkpoint 存在一起。** `pip freeze > ckpt/step_10000/requirements.lock`。半年后想接着训，这个文件比你的记忆可靠。
+
+### 环境隔离方式怎么选
+
+| 方式 | 什么时候用 | 优点 | 代价 |
+| --- | --- | --- | --- |
+| `conda` / `mamba` | 单机、要装 CUDA toolkit 但没 root | 能装非 Python 依赖 | 环境体积大，解析慢 |
+| `uv` / `venv` + pip | 单机、CUDA 已装好（最常见） | 极快，简单 | 不管非 Python 依赖 |
+| Docker（NGC 镜像） | 多机集群、要保证所有节点一致 | 一致性最强，可移植 | 需要权限，调试稍麻烦 |
+
+判断规则：**一个人在一台机器上学习 → `uv`；团队在集群上出活 → Docker。** 中间状态用 conda。
+
+### 可复现性：种子只是第一步
+
+固定<Term id="seed">随机种子（Random Seed）</Term>——决定初始化、数据打乱、dropout 等随机行为的起点数字——只解决了一半问题。完整的可复现性有三层，代价递增：
+
+| 层级 | 做法 | 代价 | 什么时候要 |
+| --- | --- | --- | --- |
+| L1 种子固定 | `seed_all(1337)` | 零 | **永远要** |
+| L2 数据顺序固定 | 记录并恢复采样器状态 | 几乎为零 | 断点续训（T4.3）时必需 |
+| L3 逐位确定 | 关掉 cuDNN 自动调优、用确定性算子 | **慢 10%~30%** | 只在追查数值 bug 时临时开 |
+
+日常训练**只做 L1 + L2**。L3 的开销不值得，而且多卡浮点求和顺序本身就不保证一致——追求逐位复现在分布式场景下基本是徒劳。
+
+## 💻 核心代码
+
+流程第 3~5 步，一份**钉死版本**的依赖清单（版本号为 2026 年初的一组已知可互相配合的组合，请按自己的 CUDA 调整）：
+
+```text
+# requirements.txt —— 全部用 == 锁定
+torch==2.6.0                  # 先按 CUDA 版本选好，其它包跟着它走
+transformers==4.49.0
+datasets==3.3.0
+tokenizers==0.21.0
+accelerate==1.4.0
+deepspeed==0.16.3             # T4.1 用
+peft==0.14.0                  # T6.3 用
+trl==0.15.0                   # T6.2/6.5 用
+bitsandbytes==0.45.0          # T6.3 QLoRA 用
+safetensors==0.5.0
+sentencepiece==0.2.0
+numpy==2.1.0
+pyyaml==6.0.2
+tqdm==4.67.0
+wandb==0.19.0                 # 或 tensorboard，T4.4 用
+```
+
+```bash
+# scripts/setup_env.sh
+set -euo pipefail
+
+nvidia-smi                                   # ① 先看驱动支持的 CUDA 上限
+
+uv venv .venv --python 3.11 && source .venv/bin/activate   # ② 隔离环境
+
+# ③ PyTorch 必须单独装，索引地址要和你的 CUDA 对上
+uv pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cu124
+
+uv pip install -r requirements.txt           # ④ 其余依赖
+
+# ⑤ 可选加速件：编译很慢，优先找预编译 wheel。装不上也不影响训练，
+#    PyTorch 2.x 内建的 scaled_dot_product_attention 已经够快（见 T3.5）
+uv pip install flash-attn==2.7.4 --no-build-isolation || \
+  echo "flash-attn 装失败，将回退到 PyTorch 内建 SDPA，不影响正确性"
+```
+
+流程第 6 步，**五项冒烟检查**。这个脚本能在 30 秒内告诉你环境是不是好的：
+
+```python
+# scripts/check_env.py —— 环境冒烟测试，五项全绿才开工
+import torch, platform
+
+def check():
+    print(f"Python {platform.python_version()} | torch {torch.__version__}")
+
+    # ① GPU 可见性与显存
+    assert torch.cuda.is_available(), "看不到 GPU：驱动或容器 --gpus 参数有问题"
+    n = torch.cuda.device_count()
+    for i in range(n):
+        p = torch.cuda.get_device_properties(i)
+        print(f"  GPU{i}: {p.name} | {p.total_memory/2**30:.1f} GiB | SM {p.major}.{p.minor}")
+
+    # ② bf16 支持（Ampere 及以后才有；没有就只能用 fp16，见 T3.5）
+    print(f"  bf16 支持: {torch.cuda.is_bf16_supported()}")
+
+    # ③ 注意力后端：有 flash 用 flash，没有就用 PyTorch 内建，两者都没有才是问题
+    try:
+        import flash_attn; print(f"  flash-attn {flash_attn.__version__}")
+    except ImportError:
+        print("  flash-attn 未安装 → 回退 PyTorch SDPA（可接受）")
+
+    # ④ 真跑一次矩阵乘，测实际算力（用来估 MFU，见 T0.3）
+    a = torch.randn(8192, 8192, device="cuda", dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+    import time; t0 = time.time()
+    for _ in range(10):
+        a @ a
+    torch.cuda.synchronize()
+    tflops = 10 * 2 * 8192**3 / (time.time() - t0) / 1e12
+    print(f"  实测 bf16 矩阵乘: {tflops:.0f} TFLOP/s")
+
+    # ⑤ 多卡通信（单卡跳过）
+    if n > 1:
+        print("  多卡：请另跑 `torchrun --nproc_per_node=%d scripts/check_nccl.py`" % n)
+
+if __name__ == "__main__":
+    check()
+```
+
+流程第 7 步，**种子固定**。这段代码后面每个训练脚本开头都要调用：
+
+```python
+# src/utils.py
+import os, random, numpy as np, torch
+
+def seed_all(seed: int, deterministic: bool = False):
+    """L1 + 可选 L3 的可复现性设置。日常训练 deterministic 保持 False。"""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+
+    if deterministic:                       # 只在追查数值 bug 时开，会慢 10%~30%
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True)
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    else:
+        torch.backends.cudnn.benchmark = True          # 让 cuDNN 自动挑最快算法
+        torch.backends.cuda.matmul.allow_tf32 = True   # A100 及以后开 TF32，明显更快
+        torch.backends.cudnn.allow_tf32 = True
+```
+
+## 🎛️ 参数配置
+
+环境层面真正需要你决定的参数不多，但每个都会咬人：
+
+| 参数 | 干什么 | 典型取值（2026 年） | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `seed` | 固定所有随机行为 | `1337` / `42`，任意整数 | 换种子会让 loss 曲线小幅漂移（见 [T7.2](../07-eval/02-ablation.mdx) 种子方差） | 做消融实验时至少跑 3 个不同种子 |
+| `torch.backends.cuda.matmul.allow_tf32` | A100+ 上用 TF32 做矩阵乘 | `True` | 关掉慢约 2~3 倍，精度提升可忽略 | 几乎不需要关 |
+| `deterministic` | 逐位可复现 | `False` | 开启慢 10%~30% | 只在追查 NaN / 数值 bug 时临时开 |
+| `OMP_NUM_THREADS` | 每进程的 CPU 线程数 | `8`（多卡时设成 `CPU核数/卡数`） | 不设会让多卡进程抢 CPU，数据加载变慢 | 多卡训练必设 |
+| `TOKENIZERS_PARALLELISM` | 分词器并行 | `false` | 不设会在 fork 后刷一屏警告 | 用 DataLoader 多进程时设 |
+| `NCCL_DEBUG` | 多卡通信日志 | 平时 `WARN`，排错 `INFO` | 设 `INFO` 日志量很大 | 多机训练卡住时 |
+| `HF_HOME` | 模型/数据缓存目录 | 指向大容量盘 | 不设会把系统盘塞满 | 几乎总要设 |
+
+**三档配方**：
+
+| | nano（单卡 24GB） | base（单机 8 卡） | scale（多机） |
+| --- | --- | --- | --- |
+| 隔离方式 | `uv venv` | `uv venv` 或 Docker | Docker（NGC 镜像） |
+| 启动方式 | `python train.py` | `torchrun --nproc_per_node=8` | `torchrun` + `--nnodes` / Slurm |
+| flash-attn | 装不上就用 SDPA | 建议装 | 必装 |
+| 需要设的环境变量 | `HF_HOME` | 加 `OMP_NUM_THREADS`、`TOKENIZERS_PARALLELISM` | 再加 `NCCL_*` 一组（见 [T4.2](../04-scaling/02-3d-parallel.mdx)） |
+| 冒烟测试耗时 | 30 秒 | 2 分钟（含 NCCL） | 10 分钟（含跨机通信带宽测试） |
+
+:::caution 常见坑
+- **现象**：`flash-attn` 安装时编译几十分钟然后失败，或装完 `import` 报 `undefined symbol`。**原因**：它的预编译 wheel 与 PyTorch 版本、CUDA 版本、ABI 严格绑定。**怎么办**：去 GitHub Releases 找和你 `torch` 版本完全对应的 wheel 直接装；实在装不上就不装——PyTorch 2.x 内建的 SDPA 已经包含 FlashAttention 实现，慢不了多少（见 [T3.5](../03-pretrain-loop/05-memory-speed.mdx)）。
+- **现象**：`torch.cuda.is_available()` 返回 `False`，但 `nvidia-smi` 正常。**原因**：装了 CPU 版 PyTorch，或容器没加 `--gpus all`。**怎么办**：`python -c "import torch; print(torch.version.cuda)"`，输出 `None` 就是装错了版本，重装带 `cu12x` 的构建。
+- **现象**：多卡训练启动后卡死没有任何输出。**原因**：九成是 NCCL 找不到合适的通信路径。**怎么办**：先 `export NCCL_DEBUG=INFO` 看它卡在哪一步；单机常见解法是 `export NCCL_P2P_DISABLE=1` 试一下能否绕过 P2P 问题（详见 [T4.1](../04-scaling/01-ddp-fsdp.mdx)）。
+- **现象**：同样的代码和种子，两次跑出的 loss 第 3 位小数就开始不一样。**原因**：这是正常的——TF32、cuDNN 自动调优、多卡浮点求和顺序都会引入非确定性。**怎么办**：接受它。只要曲线形状一致就没问题；真需要逐位一致再开 `deterministic=True`。
+- **现象**：训练跑着跑着系统盘满了。**原因**：`HF_HOME` 默认在 `~/.cache`。**怎么办**：开工第一件事就 `export HF_HOME=/data/hf_cache`。
+:::
+
+<DeepDive title="驱动、CUDA toolkit 与 PyTorch 三者的关系">
+
+新手最容易混淆的是三个「CUDA 版本」：
+
+1. **驱动支持的 CUDA 版本**——`nvidia-smi` 右上角那个。它是**上限**：驱动支持 12.4，你就不能跑需要 12.6 的二进制。升级它需要 root 和重启。
+2. **CUDA Toolkit 版本**——`nvcc --version`。这是**编译工具链**。只有当你要从源码编译扩展（如 `flash-attn`、自定义 CUDA 算子）时才需要它。
+3. **PyTorch 绑定的 CUDA 版本**——`torch.version.cuda`。PyTorch 的 pip 包**自带 CUDA 运行时**，所以即使系统没装 toolkit，`torch` 也能跑。
+
+关系是：`torch.version.cuda` ≤ 驱动支持版本（**必须满足**），而 `nvcc` 版本最好等于 `torch.version.cuda`（编译扩展时必须）。
+
+这解释了两个常见现象：为什么没装 CUDA toolkit 也能跑 PyTorch（自带运行时），以及为什么编译 `flash-attn` 老是失败（`nvcc` 版本和 `torch` 对不上）。
+
+**关于 TF32。** A100 之后的卡有一种叫 TF32 的格式：10 位尾数（fp32 是 23 位），但矩阵乘吞吐是 fp32 的 8 倍。PyTorch 从 1.12 起**默认关闭** `matmul` 的 TF32（为了数值一致性），所以显式打开它常常是免费的 2~3 倍提速。大模型训练对这点精度损失完全不敏感——反正主要计算跑在 bf16 上。
+
+**关于确定性的真正边界。** 即使开了 `torch.use_deterministic_algorithms(True)`，多卡训练依然不保证逐位复现：`all-reduce` 的求和顺序取决于通信拓扑和到达时序，而浮点加法不满足结合律。所以分布式场景下的「可复现」实际标准是**统计可复现**：loss 曲线在若干个种子的方差带内重合。这一点在 [T7.2](../07-eval/02-ablation.mdx) 做消融实验时至关重要。
+
+</DeepDive>
+
+:::tip 本节要点
+- 依赖一律 `==` 锁死，并把 `pip freeze` 的结果存进 checkpoint 目录——半年后的你会感谢现在的你。
+- 三个 CUDA 版本各司其职：驱动定上限、`nvcc` 管编译、PyTorch 自带运行时；装不上 `flash-attn` 就用 PyTorch 内建 SDPA，不影响正确性。
+- 日常训练只做 L1（种子）+ L2（数据顺序）可复现；`deterministic=True` 慢 10%~30%，只在查数值 bug 时开。
+- 开工前先跑 `check_env.py` 五项检查，其中「实测 bf16 矩阵乘 TFLOP/s」这个数字下一节算时间账要用。
+:::
+
+<Quiz questions={[
+  {
+    q: '`nvidia-smi` 显示 CUDA 12.4，但你 `pip install` 了绑定 CUDA 12.6 的 PyTorch。会发生什么？',
+    options: [
+      '没问题，PyTorch 会自动降级',
+      '大概率无法初始化 CUDA——驱动支持的版本是硬上限，必须换成不高于 12.4 的构建（或升级驱动）',
+      '只影响编译扩展，正常训练不受影响',
+      '会自动使用 CPU，训练变慢但能跑',
+    ],
+    answer: 1,
+    explanation: '驱动版本是硬上限：PyTorch 自带的 CUDA 运行时需要驱动支持才能加载。解法是换成 cu124 的构建，或者升级驱动（需要 root + 重启）。它不会静默降级，也不会自动回退 CPU。',
+  },
+  {
+    q: '关于 `torch.use_deterministic_algorithms(True)`，下面哪个说法正确？',
+    options: [
+      '开了它多卡训练就能逐位复现，应该常开',
+      '它只影响速度不影响结果，开着没坏处',
+      '它有 10%~30% 的速度代价，而且在多卡下仍不保证逐位复现（all-reduce 求和顺序不定），所以只在追查数值 bug 时临时开',
+      '它是断点续训的必要条件',
+    ],
+    answer: 2,
+    explanation: '确定性算子有明显速度代价，而多卡的浮点求和顺序取决于通信时序，浮点加法又不满足结合律——所以逐位复现在分布式下基本做不到。断点续训需要的是保存/恢复 RNG 状态和数据位置（L2），跟确定性算子无关。分布式场景的实际标准是「统计可复现」。',
+  },
+  {
+    q: '`check_env.py` 里为什么要实测一次 8192×8192 的 bf16 矩阵乘？',
+    options: [
+      '为了预热 GPU，让后续训练更快',
+      '为了检测显存是否有坏块',
+      '为了拿到这张卡的实际可达算力（TFLOP/s），下一节估算训练时间和 MFU 时需要这个真实数字而不是官方标称值',
+      '为了验证 bf16 的数值精度是否正确',
+    ],
+    answer: 2,
+    explanation: '官方标称峰值算力通常达不到，实际可达值受散热、功耗墙、显存带宽影响，往往只有标称的 70%~90%。T0.3 估算训练时间时用实测值才准。预热和坏块检测都不是这段代码的目的，数值精度也不是用矩阵乘吞吐来验证的。',
+  },
+]} />
+
+## 延伸阅读
+
+- [PyTorch 官方安装矩阵](https://pytorch.org/get-started/locally/)——按 CUDA 版本选构建的权威来源。
+- [PyTorch Reproducibility 文档](https://pytorch.org/docs/stable/notes/randomness.html)——确定性设置的完整清单与代价说明。
+- [FlashAttention 仓库 Releases](https://github.com/Dao-AILab/flash-attention/releases)——找和你 torch 版本对应的预编译 wheel。
+- 下一节 [T0.3 三本账：显存、算力、时间](./03-budget.mdx)：用刚测出的 TFLOP/s，算清这次训练要花多久、多少钱。

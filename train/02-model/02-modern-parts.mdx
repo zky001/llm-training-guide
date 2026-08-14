@@ -1,0 +1,337 @@
+---
+sidebar_position: 2
+title: T2.2 现代改装件
+description: RMSNorm、SwiGLU、RoPE、GQA——四个替换把 2017 年的 Transformer 升级成 2026 年的标配，每个都给出代码和参数。
+---
+
+# T2.2 现代改装件
+
+上一节写出的模型是 2019 年 GPT-2 的结构。2026 年的主流开源模型和它有四处不同，这一节逐个替换。
+
+四个改装件的共同特点是：**它们都不改变模型的整体骨架**（还是 Pre-Norm + 注意力 + 前馈 + 残差），只是把某个零件换成更好用的版本。所以可以一个一个换，每换一个跑一遍 [T2.1](./01-minimal-gpt.mdx) 的三项验收。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["基线：T2.1 的 GPT"] --> B["① LayerNorm → RMSNorm<br/>更快，效果相当"]
+    B --> C["② GELU MLP → SwiGLU<br/>更强，多一个矩阵"]
+    C --> D["③ 学习式位置嵌入 → RoPE<br/>可外推，长上下文的抓手"]
+    D --> E["④ MHA → GQA<br/>KV 缓存砍几倍"]
+    E --> F["每换一个：跑三项验收<br/>+ 记录参数量变化"]
+```
+
+| 步骤 | 干什么 | 产出物 | 主要收益 |
+| --- | --- | --- | --- |
+| ① | 换归一化层 | `RMSNorm` | 快 5%~10%，参数略减 |
+| ② | 换前馈层激活 | `SwiGLU` | 同等参数下 loss 更低 |
+| ③ | 换位置编码 | `RoPE` | 可外推，是 [T5.2](../05-midtrain/02-long-context.mdx) 长上下文的基础 |
+| ④ | 减少 KV 头 | `GQA` | 推理 KV 缓存降到 1/7（本课配置） |
+
+## 🧭 方法论
+
+### 换件顺序：从低风险到高风险
+
+| 改装件 | 风险 | 收益 | 建议 |
+| --- | --- | --- | --- |
+| RMSNorm | 极低 | 小（速度） | 直接换 |
+| SwiGLU | 低 | 中（质量） | 直接换，但**要重算隐藏维度** |
+| RoPE | 中 | 大（长上下文能力） | 换，注意 `theta` 的取值 |
+| GQA | 中 | 大（推理成本） | 训练前就要定，事后改不了 |
+
+**先换前两个跑一遍，再换后两个**——因为 RoPE 和 GQA 都会改变注意力模块的内部结构，同时改两处出了问题不好定位。
+
+### 什么时候「不换」
+
+- **复现别人的结果**：老老实实用对方的配置，一个组件不同结果就对不上。
+- **模型极小**（小于 20M）：SwiGLU 多出来的矩阵会让参数量增加约 12%，这时候不如把参数花在加层上。
+- **序列很短且永不外推**（比如固定 512 长度的分类任务）：学习式位置嵌入完全够用，RoPE 的好处用不上。
+
+除此之外，2026 年的新项目**四个都该换**。
+
+## 💻 核心代码
+
+### ① RMSNorm：去掉均值，只做缩放
+
+<Term id="rmsnorm">RMSNorm（Root Mean Square Normalization）</Term>是 LayerNorm 的简化版：不减均值、不加偏置，只按均方根缩放。
+
+```python
+# src/layers.py
+import torch, torch.nn as nn
+
+class RMSNorm(nn.Module):
+    """LayerNorm 要算均值和方差两遍；RMSNorm 只算一遍均方根。
+       效果实测相当，但少一次归约、少一组参数，快 5%~10%。"""
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))     # 只有缩放，没有平移
+
+    def forward(self, x):
+        # 关键：归一化在 fp32 里算，避免 bf16 下平方和溢出或精度丢失
+        dtype = x.dtype
+        x = x.float()
+        x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
+        return (x.to(dtype)) * self.weight
+```
+
+### ② SwiGLU：给前馈层装一个门
+
+<Term id="swiglu">SwiGLU</Term>把前馈层从「升维 → 激活 → 降维」改成「两路升维，一路当内容一路当开关，相乘后降维」。
+
+```python
+class SwiGLU(nn.Module):
+    """三个矩阵：gate（开关）、up（内容）、down（降回去）。
+       注意隐藏维要按 2/3 缩放，否则参数量会比 GELU 版多 50%。"""
+    def __init__(self, d_model: int, hidden: int, bias: bool = False):
+        super().__init__()
+        self.gate = nn.Linear(d_model, hidden, bias=bias)
+        self.up   = nn.Linear(d_model, hidden, bias=bias)
+        self.down = nn.Linear(hidden, d_model, bias=bias)
+
+    def forward(self, x):
+        # SiLU(gate) 起「开关」作用：决定 up 这一路的信息放行多少
+        return self.down(nn.functional.silu(self.gate(x)) * self.up(x))
+
+
+def swiglu_hidden(d_model: int, multiple_of: int = 128) -> int:
+    """标准做法：4 * d_model * 2/3，再对齐到 128 的倍数（对齐能让矩阵乘更快）。
+       本课 d_model=896 → 4*896*2/3 = 2389 → 对齐后 2432。
+       实际项目里也常直接指定，如本课配置写的 4864（约 5.4×d_model，偏宽的选择）。"""
+    h = int(4 * d_model * 2 / 3)
+    return multiple_of * ((h + multiple_of - 1) // multiple_of)
+```
+
+### ③ RoPE：把位置编成旋转角度
+
+<Term id="rope">RoPE（旋转位置编码）</Term>不再给每个位置发一个「工牌向量」，而是**按位置把 Q 和 K 向量旋转一个角度**。旋转的妙处是：两个向量的点积只取决于它们的**角度差**，也就是**相对位置**。
+
+```python
+class RoPE(nn.Module):
+    """预计算每个位置、每个频率的 cos/sin，forward 时套用旋转。"""
+    def __init__(self, head_dim: int, max_seq: int = 2048, theta: float = 10000.0):
+        super().__init__()
+        self.head_dim, self.theta = head_dim, theta
+        self._build(max_seq)
+
+    def _build(self, seq_len: int):
+        # 频率：低维转得快（管局部），高维转得慢（管长程）
+        inv_freq = 1.0 / (self.theta ** (torch.arange(0, self.head_dim, 2).float() / self.head_dim))
+        t = torch.arange(seq_len).float()
+        freqs = torch.outer(t, inv_freq)                     # (seq, head_dim/2)
+        self.register_buffer("cos", freqs.cos()[None, None], persistent=False)
+        self.register_buffer("sin", freqs.sin()[None, None], persistent=False)
+        self.cached_len = seq_len
+
+    @staticmethod
+    def _rotate_half(x):
+        x1, x2 = x.chunk(2, dim=-1)
+        return torch.cat((-x2, x1), dim=-1)
+
+    def forward(self, q, k, offset: int = 0):
+        """q, k 形状 (B, H, T, D)。offset 用于推理时的 KV 缓存续接。"""
+        T = q.shape[2]
+        if offset + T > self.cached_len:
+            self._build(offset + T)                          # 超长时重建（T5.2 会用到）
+        cos = self.cos[..., offset:offset+T, :].repeat_interleave(2, dim=-1).to(q.dtype)
+        sin = self.sin[..., offset:offset+T, :].repeat_interleave(2, dim=-1).to(q.dtype)
+        q = q * cos + self._rotate_half(q) * sin
+        k = k * cos + self._rotate_half(k) * sin
+        return q, k
+```
+
+### ④ GQA：多个查询头共用一组 KV
+
+<Term id="gqa">GQA（分组查询注意力）</Term>让 14 个查询头共用 2 组 K/V 头。质量几乎不掉，但推理时的 <Term id="kv-cache">KV 缓存</Term>直接降到 1/7。
+
+```python
+class Attention(nn.Module):
+    """把 ③ RoPE 和 ④ GQA 一起装进注意力模块。"""
+    def __init__(self, cfg):
+        super().__init__()
+        self.n_head, self.n_kv_head = cfg.n_head, cfg.n_kv_head
+        self.head_dim = cfg.d_model // cfg.n_head
+        self.n_rep = self.n_head // self.n_kv_head       # 每组 KV 被几个 Q 头共用
+        assert self.n_head % self.n_kv_head == 0
+
+        # 注意 K、V 的输出维度按 n_kv_head 缩小——这就是省下来的地方
+        self.wq = nn.Linear(cfg.d_model, self.n_head * self.head_dim, bias=False)
+        self.wk = nn.Linear(cfg.d_model, self.n_kv_head * self.head_dim, bias=False)
+        self.wv = nn.Linear(cfg.d_model, self.n_kv_head * self.head_dim, bias=False)
+        self.wo = nn.Linear(cfg.d_model, cfg.d_model, bias=False)
+        self.rope = RoPE(self.head_dim, cfg.block_size, cfg.rope_theta)
+
+    def forward(self, x, offset: int = 0):
+        B, T, C = x.shape
+        q = self.wq(x).view(B, T, self.n_head,    self.head_dim).transpose(1, 2)
+        k = self.wk(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+        v = self.wv(x).view(B, T, self.n_kv_head, self.head_dim).transpose(1, 2)
+
+        q, k = self.rope(q, k, offset)                   # ③ 旋转位置编码
+
+        # ④ 把 2 组 KV 复制成 14 组来对齐 Q（PyTorch 2.5+ 可用 enable_gqa=True 免去这步）
+        k = k.repeat_interleave(self.n_rep, dim=1)
+        v = v.repeat_interleave(self.n_rep, dim=1)
+
+        y = nn.functional.scaled_dot_product_attention(q, k, v, is_causal=(offset == 0))
+        return self.wo(y.transpose(1, 2).contiguous().view(B, T, C))
+```
+
+把四件套装进 Block：
+
+```python
+class ModernBlock(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.ln1 = RMSNorm(cfg.d_model, cfg.norm_eps)      # ①
+        self.attn = Attention(cfg)                          # ③ + ④
+        self.ln2 = RMSNorm(cfg.d_model, cfg.norm_eps)      # ①
+        self.mlp = SwiGLU(cfg.d_model, cfg.ffn_hidden)      # ②
+
+    def forward(self, x, offset: int = 0):
+        x = x + self.attn(self.ln1(x), offset)
+        x = x + self.mlp(self.ln2(x))
+        return x
+```
+
+:::caution 这个类比在哪里不准确
+把 SwiGLU 的门控说成「开关」容易让人以为它是个 0/1 的闸门——不是。`SiLU` 的输出是连续的实数（还可以是负数），所以它做的是**逐维度的连续加权**，某些维度会被放大、某些被抑制、某些被反号。「开关」只是抓住了「一路控制另一路」这个结构。
+
+RoPE 的「旋转」也有个常见误解：以为是把整个向量在高维空间里转一个角度。实际上是把 `head_dim` 维向量**两两配对成一堆二维平面，每个平面各转各的角度**——低维的平面转得快，高维的转得慢。所以它更像一组转速不同的表盘，而不是一次整体旋转。
+:::
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值（2026 年） | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `norm_eps` | RMSNorm 的数值稳定项 | `1e-6`（bf16）/ `1e-5` | 太小 → bf16 下可能出 inf；太大 → 归一化不彻底 | bf16 训练建议 `1e-6` 并在 fp32 里算 |
+| `ffn_hidden` | SwiGLU 隐藏维 | `≈ 8/3 × d_model`，对齐 128 | 调大 → 参数和算力都涨；这是最大的参数开关 | 调模型规模时 |
+| `rope_theta` | RoPE 基频 | 训练 2048~4096 长度用 `10000`；长上下文用 `500000`~`1000000` | 调大 → 低频转得更慢，能表示更长距离 | **[T5.2](../05-midtrain/02-long-context.mdx) 扩上下文的核心旋钮** |
+| `n_kv_head` | KV 头组数 | `n_head/4` ~ `n_head/8`；本课 14 头配 2 组 | 调小 → KV 缓存更省，质量略降；等于 1 就是 MQA | 训练前定死，事后改不了 |
+| `head_dim` | 每个头的维度 | 64 或 128 | 小于 64 表达力不足；大于 128 收益递减 | **保持在 64~128 之间** |
+| `multiple_of` | 隐藏维对齐 | 128（或 256） | 不对齐 → 矩阵乘用不上 Tensor Core 的最优路径 | 几乎总该对齐 |
+
+**四件套的参数量影响**（`d_model=896`、24 层）：
+
+| 配置 | 每层参数 | 24 层总计 | 相对基线 |
+| --- | --- | --- | --- |
+| T2.1 基线（LayerNorm + GELU MLP，`ffn=4d`） | 12.9M | 310M | 100% |
+| 换 RMSNorm | 12.9M | 310M | 99.9%（省下 bias 和 beta） |
+| 再换 SwiGLU（`ffn=8/3·d` 对齐 2432） | 9.7M | 233M | 75%（**同参数下可以加层**） |
+| 再换 GQA（14 头 → 2 组 KV） | 8.5M | 205M | 66% |
+| 本课最终（`ffn_hidden=4864` 偏宽） | 18.6M | 448M | 参数花在 FFN 上 |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale（7B 参考） |
+| --- | --- | --- | --- |
+| `norm_eps` | 1e-6 | 1e-6 | 1e-5 |
+| `d_model` / `ffn_hidden` | 384 / 1024 | 896 / 4864 | 4096 / 11008 |
+| `n_head` / `n_kv_head` | 6 / 6（不用 GQA，太小没意义） | 14 / 2 | 32 / 8 |
+| `rope_theta` | 10000 | 10000（T5.2 扩窗时改 1000000） | 500000 |
+| `head_dim` | 64 | 64 | 128 |
+
+:::caution 常见坑
+- **现象**：换成 SwiGLU 后参数量涨了 50%，训练变慢。**原因**：SwiGLU 有三个矩阵而不是两个，直接沿用 `hidden = 4*d_model` 就会多出一半参数。**怎么办**：按 `8/3 × d_model` 重算（即 `4 × 2/3`），这样参数量与 GELU 版持平。
+- **现象**：bf16 训练时 RMSNorm 输出 inf。**原因**：`x.pow(2)` 在 bf16 下容易溢出（bf16 的表示范围虽大，但精度低，平方和累积误差明显）。**怎么办**：如代码所示，**归一化内部转 fp32 计算再转回来**——这是所有主流实现的标准做法。
+- **现象**：RoPE 实现了，但序列一超过 `max_seq` 就报错或者结果乱掉。**原因**：预计算的 cos/sin 表长度不够。**怎么办**：代码里的动态 `_build` 就是解法；但注意**超出训练长度的外推效果会明显下降**，真要扩窗要走 [T5.2](../05-midtrain/02-long-context.mdx) 的流程。
+- **现象**：GQA 换上后 loss 明显变差。**原因**：`n_kv_head` 设得太小（比如 32 头配 1 组，即 MQA），或者模型本身太小。**怎么办**：小模型（小于 0.3B）的注意力头本来就少，GQA 的压缩空间有限，直接用 MHA；0.5B 以上用 `n_head/4` ~ `n_head/8` 比较稳。
+- **现象**：`repeat_interleave` 让显存占用变高。**原因**：把 2 组 KV 物化成 14 组，白白多占了显存。**怎么办**：PyTorch 2.5 之后 `scaled_dot_product_attention` 支持 `enable_gqa=True`，直接接受不同的 Q/KV 头数，不需要复制。
+:::
+
+<DeepDive title="RoPE 的数学、SwiGLU 的 2/3 系数、GQA 的 KV 缓存账">
+
+**RoPE 为什么能编码相对位置。** 把 `head_dim` 维向量按相邻两维配对，第 $i$ 对配一个频率 $\theta_i = \text{base}^{-2i/d}$。位置 $m$ 处的旋转矩阵作用在第 $i$ 对上是
+
+$$
+R_m^{(i)} = \begin{pmatrix} \cos m\theta_i & -\sin m\theta_i \\ \sin m\theta_i & \cos m\theta_i \end{pmatrix}
+$$
+
+关键性质是旋转矩阵满足 $R_m^\top R_n = R_{n-m}$，于是
+
+$$
+\langle R_m q,\ R_n k \rangle = q^\top R_m^\top R_n k = q^\top R_{n-m} k
+$$
+
+注意力分数**只依赖 $n - m$**，也就是相对位置。这是 RoPE 相比可学习绝对位置嵌入的根本优势：它把「相对性」编进了运算本身，而不是指望模型自己学出来。
+
+**base（`rope_theta`）的含义。** 第 $i$ 对的旋转周期是 $2\pi / \theta_i = 2\pi \cdot \text{base}^{2i/d}$。base 越大，高维那些对的周期越长，能区分的距离越远。训练长度 2048 时 base=10000 够用；要处理 32k 上下文，base 必须提到 $10^5 \sim 10^6$ 量级，否则最慢的那一对在训练长度内还没转完半圈，模型就没见过更大的角度——这正是 [T5.2](../05-midtrain/02-long-context.mdx) 长上下文扩展的原理。
+
+**SwiGLU 的 2/3 从哪来。** 标准 FFN 有 2 个矩阵，参数量 $2 \cdot d \cdot h$；SwiGLU 有 3 个，参数量 $3 \cdot d \cdot h'$。要让两者参数相同：
+
+$$
+3 d h' = 2 d h \implies h' = \tfrac{2}{3} h = \tfrac{2}{3} \cdot 4d = \tfrac{8}{3} d
+$$
+
+所以「$8/3 \times d_{\text{model}}$」不是玄学，是等参数量的换算结果。Shazeer（2020）的消融显示，在**参数量对齐**的前提下 SwiGLU 仍然优于 GELU，这才是它被普遍采用的理由——不是靠多加参数赢的。
+
+**GQA 的 KV 缓存账。** 推理时每个 token 要缓存 K 和 V，占用：
+
+$$
+\text{KV bytes} = 2 \times n_{\text{layer}} \times n_{\text{kv\_head}} \times d_{\text{head}} \times \text{seq} \times \text{bytes}
+$$
+
+本课 base 档（24 层、head_dim 64、bf16）在 32k 上下文下：
+
+| 配置 | 每序列 KV 缓存 |
+| --- | --- |
+| MHA（14 个 KV 头） | 24 × 14 × 64 × 32768 × 2 × 2 B ≈ **2.8 GB** |
+| GQA（2 组 KV 头） | ≈ **0.40 GB** |
+| MQA（1 组） | ≈ 0.20 GB |
+
+差 7 倍。对推理服务来说，KV 缓存直接决定并发数——同样 40GB 显存，GQA 能同时服务的请求数是 MHA 的 7 倍。这就是 2023 年之后几乎所有开源模型都用 GQA 的原因（上篇 [6.2 节](/docs/inference/kv-cache)讲了 KV 缓存的原理）。
+
+**为什么不干脆全用 MQA（1 组 KV）？** Ainslie 等人（2023）的消融显示 MQA 会有可测量的质量下降，而 GQA 在 $n_{\text{kv}} = n_{\text{head}}/8$ 附近几乎无损。所以 GQA 是那个甜点：拿走了 MQA 大部分的显存收益，却几乎没有它的质量损失。
+
+</DeepDive>
+
+:::tip 本节要点
+- 换 SwiGLU 时**必须把隐藏维改成 `8/3 × d_model`**，否则参数量凭空多 50%——它的优势是等参数量下更好，不是靠加参数。
+- RMSNorm 的归一化**必须在 fp32 里算**再转回 bf16，否则平方和会溢出。
+- `rope_theta` 是长上下文的核心旋钮：训练 2k 用 10000，扩到 32k 要提到 $10^5 \sim 10^6$ 量级。
+- GQA 用 `n_head/4` ~ `n_head/8` 组 KV，推理 KV 缓存降到几分之一而质量几乎不掉；`n_kv_head` **训练前定死，事后改不了**。
+:::
+
+<Quiz questions={[
+  {
+    q: '把 GELU 前馈层（hidden = 4×d_model）换成 SwiGLU 时，隐藏维应该设成多少才能保持参数量不变？',
+    options: [
+      '还是 4×d_model，SwiGLU 不增加参数',
+      '8/3 × d_model —— 因为 SwiGLU 有 3 个矩阵而不是 2 个，3×d×h′ = 2×d×4d 解出 h′ = 8d/3',
+      '2×d_model',
+      '6×d_model，需要更大的隐藏维才能发挥效果',
+    ],
+    answer: 1,
+    explanation: 'SwiGLU 用 gate/up/down 三个矩阵，直接沿用 4×d_model 会让 FFN 参数量多 50%。按等参数量换算得 8/3 × d_model（实践中再对齐到 128 的倍数）。SwiGLU 的价值恰恰在于「参数量对齐后仍然更好」，用多加参数换来的提升说明不了什么。',
+  },
+  {
+    q: 'RoPE 的注意力分数只依赖相对位置 (n−m)，这个性质来自哪里？',
+    options: [
+      '因为把位置嵌入加到了 Q 和 K 上',
+      '因为旋转矩阵满足 R_m 的转置乘 R_n 等于 R_(n−m)，于是 Q 和 K 的内积中绝对位置被消掉，只剩下差值',
+      '因为使用了因果遮罩',
+      '因为 cos 和 sin 是周期函数',
+    ],
+    answer: 1,
+    explanation: '这是 RoPE 的核心代数性质：旋转矩阵的正交性使得 R_m 转置乘 R_n = R_(n−m)。把 Q 和 K 各自按自己的位置旋转后做内积，绝对位置 m、n 自动被消去，只留下相对距离。因果遮罩管的是「能不能看」，与位置编码方式无关；周期性本身不足以推出相对性。',
+  },
+  {
+    q: '24 层、head_dim=64 的模型在 32k 上下文推理时，把 14 个 KV 头改成 2 组 GQA，KV 缓存变化是？',
+    options: [
+      '不变，GQA 只影响训练速度',
+      '从约 2.8 GB 降到约 0.40 GB（降为 1/7），意味着同样显存能服务约 7 倍的并发请求',
+      '降低约 20%',
+      '反而增加，因为需要复制 KV',
+    ],
+    answer: 1,
+    explanation: 'KV 缓存大小正比于 n_kv_head，14 组变 2 组就是 1/7。这直接决定推理服务的并发数，是 2023 年后 GQA 成为标配的主要原因。训练时代码里虽然会 repeat_interleave 把 KV 复制开（可用 enable_gqa 免去），但推理缓存里存的始终只有 2 组。',
+  },
+]} />
+
+## 延伸阅读
+
+- [RoFormer: Enhanced Transformer with Rotary Position Embedding (Su et al., 2021)](https://arxiv.org/abs/2104.09864)——RoPE 原始论文。
+- [GLU Variants Improve Transformer (Shazeer, 2020)](https://arxiv.org/abs/2002.05202)——SwiGLU 的消融实验与 2/3 系数的由来。
+- [GQA (Ainslie et al., 2023)](https://arxiv.org/abs/2305.13245)——分组查询注意力的质量-显存权衡曲线。
+- 上篇 [3.3 多头与位置编码](/docs/transformer/multihead-position)、[6.2 KV 缓存](/docs/inference/kv-cache)——原理背景。
+- 下一节 [T2.3 参数量、FLOPs 与配置表](./03-sizing.mdx)：模型写完了，该算它到底多大、要多少算力。

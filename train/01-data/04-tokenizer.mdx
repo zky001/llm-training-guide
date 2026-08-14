@@ -1,0 +1,323 @@
+---
+sidebar_position: 4
+title: T1.4 训练自己的分词器
+description: 词表多大、中文怎么处理、数字和代码怎么切、压缩率怎么测——一个开训后就改不动的决定。
+---
+
+# T1.4 训练自己的分词器
+
+上篇 [1.3 节](/docs/language-models/tokenization)讲了 BPE 是怎么工作的。这一节讲**怎么给自己的语料训一个**，以及那个必须现在就定死的数字：**词表多大**。
+
+为什么这么重要？因为分词器决定了两件事：
+
+1. **同样的算力能读进多少文本**。中文用一个英文分词器，一个汉字可能要 2~3 个 token，等于算力打三折。
+2. **它一旦定了就改不动**。词表大小写进了模型的 embedding 形状和输出层形状，改它等于换一个模型从头训。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 采样训练语料<br/>按配比抽 5~20GB"] --> B["2. 选算法与预分词<br/>字节级 BPE + 规则"]
+    B --> C["3. 训练词表<br/>合并到目标大小"]
+    C --> D["4. 加特殊 token<br/>预留扩展位"]
+    D --> E["5. 测压缩率<br/>分语言分领域测"]
+    E --> F{"达标？"}
+    F -->|否| C
+    F -->|是| G["6. 固化并版本化<br/>tokenizer.json"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 按训练配比抽一份代表性样本 | 采样语料（不必是全量） |
+| 2 | 确定字节级 BPE 与预分词规则 | 分词器配置 |
+| 3 | 跑 BPE 合并到目标词表大小 | 词表 + 合并规则 |
+| 4 | 加入特殊 token 并预留空位 | 完整词表 |
+| 5 | 在各语言/领域上测<Term id="compression-ratio">压缩率</Term> | 压缩率对照表 |
+| 6 | 存成 `tokenizer.json` 并记录版本 | **此后不可更改** |
+
+## 🧭 方法论
+
+### 词表多大：三方权衡
+
+词表大小 `V` 同时影响三件事，方向还相反：
+
+| `V` 变大 | 好处 | 坏处 |
+| --- | --- | --- |
+| | 压缩率提高 → 同样算力读进更多文本 | 嵌入层和输出层参数变多 |
+| | 序列变短 → 注意力开销降低（平方关系） | 每个 token 的训练样本变少（长尾 token 训不好） |
+| | | 输出层 softmax 变慢 |
+
+对**小模型**这个权衡尤其尖锐。本课 base 档 `d_model=896`、`V=64000`，嵌入层就有 5700 万参数——占总参数的 11%（开了<Term id="weight-tying">权重绑定</Term>之后）。如果把 `V` 提到 15 万，嵌入占比会超过 20%，等于把参数预算花在查表上而不是计算上。
+
+判断规则（2026 年的经验区间）：
+
+| 场景 | 建议 `V` | 理由 |
+| --- | --- | --- |
+| 纯英文小模型 | 32k ~ 50k | 英文本身好切，不需要大词表 |
+| 中英双语，模型小于 1B | **48k ~ 64k** | 中文需要词表空间，但小模型经不起大嵌入层 |
+| 中英双语，模型大于 7B | 100k ~ 150k | 嵌入占比可以忽略，压缩率收益更值钱 |
+| 多语言（10 种以上） | 150k ~ 256k | 每种语言都要分配空间 |
+
+本课 base 档取 **64000**，nano 档取 **32000**（模型太小，嵌入层不能再大了）。
+
+### 中文的特殊性
+
+中文分词有两个和英文完全不同的地方：
+
+1. **没有空格**。英文分词器靠空格做预分词，中文没有这个信号。字节级 BPE 会把汉字拆成 3 个 UTF-8 字节，如果词表里没有对应的合并规则，一个汉字就要 3 个 token——这是「中文吃亏」的根源。
+2. **字符集巨大**。常用汉字几千个，加上生僻字上万。如果按字符级建基础词表，光基础字符就占掉一大块。
+
+标准解法是 **字节级 BPE（Byte-level BPE）**：基础词表固定 256 个字节，任何字符都能表示（不会有<Term id="oov">未登录词</Term>），常用汉字会在 BPE 训练中被合并成单个 token。只要训练语料里中文足够多，常用字和常见词都会拿到自己的 token。
+
+### 压缩率：唯一重要的评价指标
+
+压缩率（平均每个 token 装多少字符）直接决定训练效率。测法很简单，但**必须分语言、分领域测**：
+
+| 内容类型 | 好的压缩率（中英双语 64k 词表，2026 年） |
+| --- | --- |
+| 中文散文 | 1.4 ~ 1.7 字符/token |
+| 中文技术文档 | 1.3 ~ 1.5 |
+| 英文散文 | 3.8 ~ 4.5 |
+| 代码 | 3.0 ~ 3.8 |
+| 数字 / 公式 | 1.0 ~ 2.0（数字通常单独切） |
+
+判断规则：**用一个通用开源分词器做基线，你自训的分词器在目标语言上应该比它好 15% 以上**——否则不如直接用现成的，省事且生态兼容。
+
+### 数字和代码要特殊处理
+
+两条被反复验证的经验：
+
+- **数字按单个数位切分**。如果 `2024` 是一个 token 而 `2025` 是另一个，模型很难学会算术。把数字统一切成单个数字，算术能力明显更好。代价是数字文本的序列变长。
+- **代码要保留缩进**。把连续空格合并会破坏 Python 的语义。标准做法是给常见的缩进模式（2 / 4 / 8 个空格）各分配 token。
+
+## 💻 核心代码
+
+流程第 1 步，按配比采样。**不需要用全量语料训分词器**——几 GB 的代表性样本就够，而且快得多：
+
+```python
+# scripts/sample_for_tokenizer.py —— 按训练配比抽样
+import json, random, glob
+
+MIXTURE = {"zh_web": .35, "zh_book": .15, "en_web": .25, "code": .15, "math": .10}
+
+def sample(out_path="data/tok_sample.txt", target_gb=10, seed=1337):
+    """关键：样本配比必须和训练配比一致，否则词表会偏向采样多的语言。"""
+    rng = random.Random(seed)
+    budget = {k: v * target_gb * 2**30 for k, v in MIXTURE.items()}
+    with open(out_path, "w", encoding="utf-8") as out:
+        for src, quota in budget.items():
+            used = 0
+            for p in glob.glob(f"data/clean/{src}-*.jsonl"):
+                for line in open(p, encoding="utf-8"):
+                    if used >= quota:
+                        break
+                    d = json.loads(line)
+                    if rng.random() < 0.3:          # 随机稀疏抽，避免只取到文件开头
+                        out.write(d["text"] + "\n")
+                        used += len(d["text"].encode())
+            print(f"{src}: {used/2**30:.2f} GB")
+```
+
+流程第 2~4 步，训练分词器。用 HuggingFace `tokenizers` 库，逐项配置都写清楚了：
+
+```python
+# scripts/train_tokenizer.py —— 字节级 BPE 训练
+from tokenizers import Tokenizer, models, trainers, pre_tokenizers, decoders, normalizers
+
+SPECIAL = [
+    "<|endoftext|>",     # 文档分隔，预训练打包时用（见 T3.1）
+    "<|pad|>",           # 补白
+    "<|im_start|>",      # 对话模板用（见 T6.1）——现在就预留，免得后面扩词表
+    "<|im_end|>",
+]
+# 再预留一批空位，后训练阶段想加新的控制 token 就不用改词表大小
+RESERVED = [f"<|reserved_{i}|>" for i in range(28)]
+
+def train(files, vocab_size=64000, out="tokenizer.json"):
+    tok = Tokenizer(models.BPE(byte_fallback=True))   # 字节兜底：任何字符都编得出来
+
+    # ① 规范化：统一 Unicode 形式，避免同字不同码占两个 token
+    tok.normalizer = normalizers.Sequence([normalizers.NFKC()])
+
+    # ② 预分词规则——这一段决定了数字和代码怎么切
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        # 数字逐位切开：模型的算术能力靠它
+        pre_tokenizers.Digits(individual_digits=True),
+        # 字节级：中文、emoji、任意字节都能表示，且不产生 OOV
+        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=True),
+    ])
+    tok.decoder = decoders.ByteLevel()
+
+    trainer = trainers.BpeTrainer(
+        vocab_size=vocab_size,
+        special_tokens=SPECIAL + RESERVED,
+        min_frequency=2,                  # 只出现 1 次的组合不值得占词表位
+        show_progress=True,
+        initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),   # 256 个字节全部保底
+    )
+    tok.train(files, trainer)
+    tok.save(out)
+    print(f"词表大小：{tok.get_vocab_size()}")
+    return tok
+```
+
+流程第 5 步，压缩率评测。**这是决定要不要重训的唯一依据**：
+
+```python
+# scripts/eval_tokenizer.py —— 分领域压缩率对比
+from tokenizers import Tokenizer
+
+SAMPLES = {                      # 每类准备 100~500 KB 真实文本
+    "中文散文": "data/eval_text/zh_prose.txt",
+    "中文技术": "data/eval_text/zh_tech.txt",
+    "英文":     "data/eval_text/en.txt",
+    "代码":     "data/eval_text/code.txt",
+    "数学":     "data/eval_text/math.txt",
+}
+
+def compression(tok, text: str) -> float:
+    return len(text) / max(len(tok.encode(text).ids), 1)      # 字符数 / token 数
+
+def compare(mine_path="tokenizer.json", baseline_path=None):
+    mine = Tokenizer.from_file(mine_path)
+    base = Tokenizer.from_file(baseline_path) if baseline_path else None
+    print(f"{'类别':10} {'自训':>8} {'基线':>8} {'提升':>8}")
+    for name, path in SAMPLES.items():
+        text = open(path, encoding="utf-8").read()
+        a = compression(mine, text)
+        if base:
+            b = compression(base, text)
+            print(f"{name:10} {a:>8.2f} {b:>8.2f} {(a/b-1):>7.1%}")
+        else:
+            print(f"{name:10} {a:>8.2f}")
+
+def sanity_checks(tok):
+    """三个必查项：可逆、无 OOV、特殊 token 不被拆开"""
+    for s in ["你好，世界！", "def f(x):\n    return x**2", "3.14159", "🚀 emoji"]:
+        assert tok.decode(tok.encode(s).ids) == s, f"不可逆: {s}"
+    ids = tok.encode("<|im_start|>", add_special_tokens=False).ids
+    assert len(ids) == 1, "特殊 token 被拆开了——检查 special_tokens 配置"
+    print("三项检查通过")
+```
+
+<BpePlayground />
+
+拿这个实验体会 BPE 的合并过程：把训练语料改成中英混合，观察前几十次合并优先合并了什么（通常是最高频的字母对和常见词缀）。这解释了为什么**采样配比必须和训练配比一致**——BPE 只会为它见得多的语言分配词表空间。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值（2026 年） | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `vocab_size` | 词表大小 | 中英双语小模型 48k~64k | 调大 → 压缩率升、嵌入参数涨、长尾 token 训不足；调小反之 | **训练前必须定死，之后不可改** |
+| `min_frequency` | 合并的最低频次 | 2 | 调大 → 词表里全是高频组合，长尾覆盖差 | 语料很小时调到 1 |
+| `individual_digits` | 数字是否逐位切 | `True` | 关掉 → 数字序列变短但算术能力明显下降 | 几乎总该开 |
+| `byte_fallback` | 字节兜底 | `True` | 关掉会出现 OOV，遇到生僻字直接丢失信息 | 必须开 |
+| 规范化形式 | Unicode 归一 | `NFKC` | 不做 → 全角半角、组合字符各占一份词表 | 中文语料必做 |
+| 特殊 token 数 | 控制符号 | 4 个必需 + 28 个预留 | 不预留 → 后训练想加新控制符只能扩词表（麻烦） | **现在就预留** |
+| 采样语料大小 | 训分词器用多少文本 | 5~20 GB | 再多收益极小，时间线性增长 | 内存不足时降到 2GB |
+| 采样配比 | 各语言在样本里的占比 | 与训练配比一致 | 不一致 → 词表偏向采样多的语言 | 必须一致 |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale |
+| --- | --- | --- | --- |
+| `vocab_size` | 32000 | 64000 | 128000 ~ 152000 |
+| 采样语料 | 1 GB | 10 GB | 50 GB |
+| 训练耗时 | 5~15 分钟 | 1~3 小时（内存约 32GB） | 6~12 小时（内存 100GB 以上） |
+| 嵌入层参数占比 | 约 24%（`d_model=384`） | 约 11%（`d_model=896`，已开权重绑定） | 约 3%（`d_model=4096`） |
+| 中文压缩率目标 | 高于 1.3 字符/token | 高于 1.5 | 高于 1.6 |
+| 是否开权重绑定 | **必须开** | 开 | 可以不开 |
+
+:::caution 常见坑
+- **现象**：训练跑到一半，发现想加一个新的特殊 token。**原因**：没预留。**怎么办**：**现在就预留 20~30 个 `<|reserved_N|>`**。事后扩词表要改 embedding 形状，等于模型架构变了，已训的 checkpoint 会对不上。
+- **现象**：自训分词器中文压缩率还不如通用开源分词器。**原因**：采样语料里中文占比太低，或者 `vocab_size` 太小被英文和代码挤占了。**怎么办**：检查采样配比是否与训练配比一致；如果自训的优势不到 15%，**直接用开源分词器更划算**（生态兼容、少一个出错点）。
+- **现象**：编码再解码回来和原文不一样。**原因**：NFKC 规范化是有损的，或者预分词规则丢了空格。**怎么办**：这在预训练里可以接受（模型学的是规范化后的文本），但**要清楚地知道自己丢了什么**；对代码语料尤其要跑一遍可逆性检查。
+- **现象**：模型算术能力特别差。**原因**：数字没有逐位切分，`2024` 和 `2025` 是完全不同的 token，模型学不到进位规则。**怎么办**：`individual_digits=True`，这是廉价且显著的改进。
+- **现象**：分词器训练时内存爆了。**原因**：`tokenizers` 库训练时会把语料的字符对统计全部放内存。**怎么办**：降低采样语料到 2~5GB，或者按行分批喂（用 `train_from_iterator`）。收益随语料量迅速饱和，10GB 和 100GB 训出来的词表差别很小。
+:::
+
+<DeepDive title="词表大小对参数量与 loss 的量化影响">
+
+**嵌入层的参数账。** 词表大小 $V$、隐藏维度 $d$，嵌入层参数是 $Vd$；如果不开权重绑定，输出层还要再来一份，共 $2Vd$。
+
+对本课 base 档（$d=896$）：
+
+| $V$ | 嵌入参数（绑定） | 占 0.5B 总量 |
+| --- | --- | --- |
+| 32,000 | 28.7M | 6.0% |
+| 64,000 | 57.3M | 11.3% |
+| 128,000 | 114.7M | 20.4% |
+| 152,000 | 136.2M | 23.3% |
+
+而对 7B 模型（$d=4096$），$V=128{,}000$ 的嵌入只占 7.5%。**这就是「大模型可以用大词表，小模型不行」的量化依据。**
+
+**权重绑定该不该开？** 让输入嵌入和输出投影共用一张表，省掉 $Vd$ 个参数。经验规律：
+
+- $Vd / N > 0.15$（嵌入占比超 15%）→ **开**，省下的参数放到层里更值。
+- 大模型（$N > 3\text{B}$）→ 可以不开，解绑通常有小幅提升。
+
+本课 base 档嵌入占比 11%，属于中间地带，选择开启——理由是小模型的每一个参数都更该花在计算上。
+
+**压缩率提升等于免费的算力。** 如果压缩率从 1.3 提到 1.6（提升 23%），同样的 30B token 预算能读进的**字符数**多 23%。换个角度：达到同样的字符覆盖量，算力省 19%。这是分词器优化的全部价值来源，也是为什么它值得花一天时间调。
+
+**一个容易被忽略的反效果：loss 数值不可比。** 词表变大后，交叉熵损失的绝对数值会变化（分类的类别数变了），而且每个 token 承载的信息量也变了。所以：
+
+- **不同词表的模型之间，loss 不能直接比较。**
+- 要比就比每字符的比特数：$\text{bits/char} = \frac{\text{loss}}{\ln 2 \times \text{压缩率}}$。
+
+这一点在 [T7.2](../07-eval/02-ablation.mdx) 做消融实验时非常关键——换了分词器再比 loss 是常见的自欺欺人。
+
+**关于「要不要自己训分词器」的诚实建议。** 如果你的语料分布和某个成熟开源分词器接近（比如都是中英混合通用语料），**直接用现成的**收益更高：省一天时间、生态兼容（能直接用别人的评测脚本）、少一个出错点。自训分词器真正划算的场景是：语料领域极特殊（医学、法律、单一小语种），或者你就是想完整走一遍流程——本课属于后者。
+
+</DeepDive>
+
+:::tip 本节要点
+- `vocab_size` 是「开训后改不动」的参数：中英双语小模型取 48k~64k，大模型才用 100k 以上；嵌入占比超过 15% 就该开权重绑定。
+- 字节级 BPE + NFKC 规范化 + **数字逐位切分**是 2026 年的标准配置，最后一条对算术能力影响明显。
+- **现在就预留 20~30 个特殊 token**，否则后训练想加控制符时只能扩词表，等于换模型。
+- 压缩率是唯一重要的评价指标，要分语言分领域测；自训分词器相比开源基线提升不到 15% 就别自训了。
+:::
+
+<Quiz questions={[
+  {
+    q: '一个 d_model=896 的 0.5B 模型，把词表从 64k 提到 152k，最主要的负面影响是？',
+    options: [
+      '压缩率下降，序列变长',
+      '嵌入层参数从约 5700 万涨到约 1.36 亿，占总参数的比例从 11% 升到 23%——大量参数预算花在了查表而不是计算上',
+      '训练速度变快但精度下降',
+      '会出现未登录词',
+    ],
+    answer: 1,
+    explanation: '嵌入参数 = V × d。小模型的 d 很小，词表一大嵌入占比就迅速膨胀，等于把有限的参数预算从「计算层」挪到「查表层」。压缩率其实会提升（不是下降），字节级 BPE 也不会产生 OOV。这正是「小模型用小词表、大模型才用大词表」的原因。',
+  },
+  {
+    q: '为什么推荐把数字逐位切分（individual_digits=True）？',
+    options: [
+      '为了压缩率更高',
+      '为了让模型学到进位等算术规则——如果 2024 和 2025 是完全不同的 token，模型很难泛化出数字之间的关系；代价是数字文本的序列变长',
+      '为了避免未登录词',
+      '为了兼容开源分词器',
+    ],
+    answer: 1,
+    explanation: '把整数当成一个 token，模型只能死记每个数字串，学不到「个位加一会进位」这类规则。逐位切分让数字有了组合结构，算术能力显著提升。代价确实是序列变长（压缩率下降），但这个交换在实践中被证明是划算的。',
+  },
+  {
+    q: '你训了两个模型：A 用 32k 词表 loss 2.9，B 用 64k 词表 loss 3.1。能得出「A 更好」的结论吗？',
+    options: [
+      '能，loss 更低就是更好',
+      '不能——词表不同时交叉熵的类别数和每个 token 承载的信息量都变了，loss 不可直接比较；应该换算成每字符比特数再比',
+      '能，但要考虑训练步数是否相同',
+      '不能，因为还需要跑下游基准',
+    ],
+    answer: 1,
+    explanation: '词表大小改变了分类问题的类别数，也改变了每个 token 平均覆盖多少字符，所以 loss 的绝对值失去了可比性。正确做法是换算成与词表无关的量：bits/char = loss / (ln2 × 压缩率)。下游基准当然也该跑，但即使只看语言建模指标，也必须先做这个换算。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Neural Machine Translation of Rare Words with Subword Units (Sennrich et al., 2016)](https://arxiv.org/abs/1508.07909)——BPE 用于分词的原始论文。
+- [HuggingFace tokenizers 文档](https://huggingface.co/docs/tokenizers)——本节代码用到的库，含各种预分词器的说明。
+- 上篇 [1.3 分词](/docs/language-models/tokenization)——BPE 原理与交互实验。
+- 本章小结与自测：[T1 小结](./99-summary.mdx)。
+- 下一节 [T2.1 从零手写一个 GPT](../02-model/01-minimal-gpt.mdx)：数据齐了，该造模型了。

@@ -1,0 +1,360 @@
+---
+sidebar_position: 2
+title: T4.2 3D 并行怎么配
+description: TP / PP / DP / SP 各切什么、并行度怎么定、口诀与速查表——大模型训练的配置艺术。
+---
+
+# T4.2 3D 并行怎么配
+
+[T4.1](./01-ddp-fsdp.mdx) 的数据并行有个前提：**每张卡至少要能装下一层的计算**。当模型大到单层的激活值都放不下，或者卡多到数据并行的通信开销吃掉收益时，就必须切开模型本身。
+
+这一节讲三种切法怎么组合。本课 base 档（0.5B / 8 卡）用不到这些——**但你需要知道它们的存在和配置口诀**，因为这是「7B 以上」和「0.5B」之间真正的工程分水岭。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 单卡装得下一层吗？"] -->|不行| B["加 TP<br/>切开每层的矩阵"]
+    A -->|行| C["2. 单卡装得下整个模型吗？"]
+    C -->|不行| D["加 PP<br/>按层切段"]
+    C -->|行| E["3. 剩下的卡全给 DP"]
+    B --> C
+    D --> E
+    E --> F["4. 序列很长？<br/>加 SP 切激活"]
+    F --> G["5. 验证：TP 不跨机<br/>PP 微批数 ≥ 4×段数"]
+    G --> H["6. 测 MFU 并调整"]
+```
+
+| 步骤 | 干什么 | 判据 |
+| --- | --- | --- |
+| 1 | 决定张量并行度 `tp` | 单层激活 + 权重是否超单卡 |
+| 2~3 | 决定流水线并行度 `pp` | 整模型是否超 `tp` 张卡的总显存 |
+| 4 | 决定序列并行 | 序列长度是否让激活值成为主要瓶颈 |
+| 5 | 检查硬约束 | TP 组内必须同机；PP 微批数足够 |
+| 6 | 实测 MFU 并微调 | 目标 0.35~0.5 |
+
+## 🧭 方法论
+
+### 三种切法各切什么
+
+| 并行方式 | 切什么 | 通信频率 | 通信量 | 对带宽的要求 |
+| --- | --- | --- | --- | --- |
+| <Term id="data-parallelism">DP</Term>（数据并行） | 切 batch | 每步 1~2 次 | `2N`~`3N` | 低（可跨机） |
+| <Term id="tensor-parallelism">TP</Term>（张量并行） | 切每层的矩阵 | **每层 2~4 次** | 每次 `B×T×d` | **极高（必须同机 NVLink）** |
+| <Term id="pipeline-parallelism">PP</Term>（流水线并行） | 按层切段 | 每个微批 1 次 | 只传激活，量小 | 中（可跨机） |
+| <Term id="sequence-parallelism">SP</Term>（序列并行） | 切序列长度 | 与 TP 配合 | 中 | 高（通常与 TP 同组） |
+
+一句话记法：**TP 通信最频繁但量小、PP 通信最稀疏、DP 介于中间。**
+
+### 配置口诀
+
+2026 年的实践共识可以压成四句：
+
+1. **TP 度 ≤ 单机卡数**（通常是 8）。TP 每层要通信 2~4 次，跨机的话延迟会吃掉一切。
+2. **PP 用来跨机**。PP 只在段与段之间传激活值，量小、频率低，正好适配机间带宽。
+3. **DP 放在最外层**，用剩下的卡。
+4. **总卡数 = tp × pp × dp**，三者相乘必须等于卡数。
+
+### 什么时候需要 TP
+
+判据是**单层的显存需求**：
+
+```
+单层显存 ≈ 层权重(约 12 d²) × 2 字节 + 激活值(约 18 × B × T × d × 2 字节)
+```
+
+| 模型 | 单层权重（bf16） | 需要 TP 吗 |
+| --- | --- | --- |
+| 0.5B（d=896） | 约 19 MB | 不需要 |
+| 7B（d=4096） | 约 400 MB | 通常不需要（FSDP 够了） |
+| 70B（d=8192） | 约 1.6 GB | **需要**（TP=8） |
+| 400B+ | 更大 | 必须（TP=8 + PP） |
+
+**经验分界线：70B 以下用 FSDP 就够，70B 以上才真的需要 TP。**
+
+### PP 的<Term id="pipeline-bubble">气泡</Term>问题
+
+流水线并行把模型切成 `pp` 段，数据像流水线一样流过。问题是启动和收尾时有段在空转——这段浪费叫「气泡」。
+
+气泡占比 ≈ `(pp - 1) / (micro_batches + pp - 1)`
+
+| `pp` | 微批数 | 气泡占比 |
+| --- | --- | --- |
+| 4 | 4 | 43% ❌ |
+| 4 | 16 | 16% |
+| 4 | 32 | **9%** ✅ |
+| 8 | 32 | 18% |
+| 8 | 64 | **10%** ✅ |
+
+**硬规则：微批数 ≥ 4 × pp**，最好 ≥ 8 × pp。这直接约束了 `grad_accum` 的下限。
+
+:::caution 这个类比在哪里不准确
+把流水线并行比作工厂流水线是贴切的，但有一处关键差异：**工厂流水线的每个工位处理完就把产品交出去，不用等；而 PP 的反向传播必须逆着走回来**。所以一个微批要「先流过去、再流回来」，前面的段在等待反向时是空闲的。这就是为什么气泡比直觉中更严重，也是 1F1B、交错式流水线等调度策略存在的原因。
+
+另一个偏差：流水线让人以为各段负载天然均衡。实际上第一段要多做 embedding、最后一段要多做输出层和 loss，**必须手工调整每段的层数**才能真正均衡——这是 PP 配置里最费事的一环。
+:::
+
+## 💻 核心代码
+
+3D 并行的完整实现依赖 Megatron-LM、DeepSpeed 或 `torch.distributed.tensor` 等框架。这里给出**配置计算与验证**的代码——这才是你实际要写的部分。
+
+```python
+# scripts/plan_parallel.py —— 3D 并行配置规划器
+from dataclasses import dataclass
+
+@dataclass
+class Cluster:
+    n_node: int
+    gpu_per_node: int = 8
+    gpu_mem_gb: float = 80
+    intra_node_gbps: float = 600     # NVLink
+    inter_node_gbps: float = 50      # InfiniBand
+
+    @property
+    def total_gpu(self): return self.n_node * self.gpu_per_node
+
+
+def plan(n_params: float, n_layer: int, d_model: int, seq: int,
+         micro_bs: int, cluster: Cluster, global_batch_tokens: int):
+    """按口诀推导 tp / pp / dp，并检查所有硬约束。"""
+    # ① 单层权重（bf16）：约 12 d² 参数
+    layer_w_gb = 12 * d_model**2 * 2 / 2**30
+    # ② 单层激活（bf16，经验式）
+    layer_act_gb = 18 * micro_bs * seq * d_model * 2 / 2**30
+
+    # ③ 定 TP：让「单层权重 + 激活」落在单卡显存的 1/4 以内（留给别的东西）
+    tp = 1
+    while (layer_w_gb + layer_act_gb) / tp > cluster.gpu_mem_gb * 0.25:
+        tp *= 2
+        if tp > cluster.gpu_per_node:
+            raise ValueError("TP 度超过单机卡数——TP 不能跨机，考虑降 micro_bs 或开 SP")
+
+    # ④ 定 PP：整模型（含优化器状态 16 字节/参数）除以 tp 张卡还装不下就切段
+    model_gb = n_params * 16 / 2**30
+    pp = 1
+    while model_gb / (tp * pp) > cluster.gpu_mem_gb * 0.6:
+        pp *= 2
+        if tp * pp > cluster.total_gpu:
+            raise ValueError("卡不够——需要更多机器或改用 ZeRO-3")
+
+    # ⑤ 剩下的给 DP
+    dp = cluster.total_gpu // (tp * pp)
+    assert tp * pp * dp == cluster.total_gpu, "tp×pp×dp 必须整除总卡数"
+
+    # ⑥ 检查硬约束
+    tokens_per_micro = micro_bs * seq
+    accum = global_batch_tokens // (tokens_per_micro * dp)
+    bubble = (pp - 1) / (accum + pp - 1) if pp > 1 else 0.0
+
+    print(f"TP={tp}  PP={pp}  DP={dp}   （共 {cluster.total_gpu} 卡）")
+    print(f"每卡显存估算：模型 {model_gb/(tp*pp):.1f} GB + 激活 "
+          f"{layer_act_gb*n_layer/(tp*pp):.1f} GB")
+    print(f"梯度累积 {accum} 微批 | 流水线气泡 {bubble:.1%}")
+
+    if pp > 1 and accum < 4 * pp:
+        print(f"⚠️ 微批数 {accum} < 4×PP({pp})，气泡过大！"
+              f"应增大 global_batch 或减小 micro_bs")
+    if tp > cluster.gpu_per_node:
+        print("⚠️ TP 跨机，性能会严重下降")
+    return dict(tp=tp, pp=pp, dp=dp, accum=accum, bubble=bubble)
+
+
+if __name__ == "__main__":
+    # 70B 模型 @ 8 机 64 卡
+    plan(n_params=70e9, n_layer=80, d_model=8192, seq=4096,
+         micro_bs=1, cluster=Cluster(n_node=8), global_batch_tokens=16_777_216)
+```
+
+进程组的划分——**这是所有 3D 并行框架内部都在做的事**：
+
+```python
+# src/parallel/groups.py —— 三维进程组划分
+import torch.distributed as dist
+
+def build_groups(tp: int, pp: int, dp: int):
+    """把 world_size 个进程排成 (pp, dp, tp) 的三维网格。
+       ★ 关键：TP 放在最内层（相邻 rank），保证同一 TP 组落在同一台机器上。"""
+    world = dist.get_world_size()
+    rank = dist.get_rank()
+    assert tp * pp * dp == world
+
+    # rank = pp_idx * (dp*tp) + dp_idx * tp + tp_idx
+    tp_idx = rank % tp
+    dp_idx = (rank // tp) % dp
+    pp_idx = rank // (tp * dp)
+
+    groups = {}
+    # TP 组：同 pp、同 dp，tp 维度上的所有 rank（连续，必然同机）
+    for p in range(pp):
+        for d in range(dp):
+            ranks = [p*(dp*tp) + d*tp + t for t in range(tp)]
+            g = dist.new_group(ranks)
+            if rank in ranks: groups["tp"] = g
+
+    # DP 组：同 pp、同 tp，dp 维度上的所有 rank
+    for p in range(pp):
+        for t in range(tp):
+            ranks = [p*(dp*tp) + d*tp + t for d in range(dp)]
+            g = dist.new_group(ranks)
+            if rank in ranks: groups["dp"] = g
+
+    # PP 组：同 dp、同 tp，pp 维度上的所有 rank（跨机，通信量小）
+    for d in range(dp):
+        for t in range(tp):
+            ranks = [p*(dp*tp) + d*tp + t for p in range(pp)]
+            g = dist.new_group(ranks)
+            if rank in ranks: groups["pp"] = g
+
+    return groups, dict(tp_idx=tp_idx, dp_idx=dp_idx, pp_idx=pp_idx)
+```
+
+PP 的层分配——**必须手工均衡**：
+
+```python
+def balance_layers(n_layer: int, pp: int, extra_first=1, extra_last=2):
+    """第一段多担 embedding，最后一段多担输出层和 loss，
+       所以给它们少分几层才能真正均衡。extra_* 是「相当于几层」的经验估算。"""
+    weights = [1.0] * pp
+    weights[0] += extra_first
+    weights[-1] += extra_last
+    total_w = sum(weights)
+    counts = [max(1, round(n_layer * (1 / w) / sum(1 / x for x in weights)))
+              for w in weights]
+    # 修正舍入误差
+    while sum(counts) > n_layer: counts[counts.index(max(counts))] -= 1
+    while sum(counts) < n_layer: counts[counts.index(min(counts))] += 1
+    print(f"{n_layer} 层分给 {pp} 段：{counts}")
+    return counts
+```
+
+<ParallelismViz />
+
+用这个实验对比三种切法的数据流：切到张量并行模式，注意每一层都有卡间通信箭头（这就是「必须同机」的原因）；切到流水线模式，注意那些空白的时间格——那就是气泡。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `tp`（张量并行度） | 每层矩阵切几份 | 1 / 2 / 4 / **8**（不超过单机卡数） | 调大 → 单卡显存降、通信频繁；跨机则性能崩 | 单层装不下时 |
+| `pp`（流水线并行度） | 模型切几段 | 1 / 2 / 4 / 8 / 16 | 调大 → 显存降、气泡增加 | 整模型装不下 `tp` 张卡时 |
+| `dp`（数据并行度） | 剩下的卡 | `总卡数 / (tp × pp)` | 由前两者决定 | 不独立调 |
+| `sp`（序列并行） | 是否切序列 | 与 `tp` 同度 | 开启显著降长序列激活显存 | `seq ≥ 8192` 时 |
+| 微批数（`grad_accum`） | 流水线里跑几个微批 | **≥ 4 × pp**，建议 ≥ 8 × pp | 太少 → 气泡吃掉一切 | 用 PP 时的硬约束 |
+| PP 调度 | 1F1B / 交错式 | 1F1B（默认）/ 交错式（气泡更小但实现复杂） | 交错式能把气泡再降一半 | 大规模时 |
+| `NCCL_SOCKET_IFNAME` | 指定通信网卡 | 如 `ib0` | 选错网卡 → 走了慢链路 | 多机必设 |
+| `NCCL_IB_DISABLE` | 禁用 InfiniBand | `0`（保持启用） | 设 1 会退回以太网，慢很多 | 排错时临时用 |
+
+**并行度速查表**（2026 年的常见配置）：
+
+| 模型 | 卡数 | TP | PP | DP | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| 0.5B（本课 base） | 8 | 1 | 1 | 8 | 纯 DDP 足够 |
+| 7B | 64 | 1 | 1 | 64 | FSDP ZeRO-2 |
+| 13B | 64 | 2 | 1 | 32 | 或纯 FSDP |
+| 70B | 512 | 8 | 4 | 16 | TP 同机、PP 跨机 |
+| 400B | 2048 | 8 | 16 | 16 | 加 SP，加交错式调度 |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale（70B 参考） |
+| --- | --- | --- | --- |
+| 卡数 | 1 | 8 | 512 |
+| TP / PP / DP | 1/1/1 | 1/1/8 | 8/4/16 |
+| SP | 否 | 否 | 是 |
+| 微批数 | 4 | 8 | 64（≥ 4×PP=16 ✅） |
+| 气泡占比 | — | — | ~4.5% |
+| 需要的框架 | 无 | PyTorch DDP | Megatron-LM / DeepSpeed |
+
+:::caution 常见坑
+- **现象**：TP=16 跨了两台机器，训练慢得离谱。**原因**：TP 每层要通信 2~4 次，跨机延迟（微秒级）×层数×步数，累积起来是灾难。**怎么办**：**TP 度绝不超过单机卡数**。要更大的并行度，往 PP 或 DP 上加。
+- **现象**：开了 PP=8，MFU 只有 0.15。**原因**：微批数不够，气泡占比过高。**怎么办**：检查 `微批数 ≥ 4 × pp`。PP=8 至少要 32 个微批，这意味着 `grad_accum` 不能小于 32。
+- **现象**：某一段流水线特别慢，其它段在等。**原因**：层分配不均衡——第一段多做 embedding、最后一段多做输出层和 loss。**怎么办**：用 `balance_layers` 那样的策略给首尾段少分层；实测各段耗时后再微调。
+- **现象**：多机训练时快时慢，波动很大。**原因**：可能选错了网卡（走了管理网而不是 IB），或者有其它任务在抢带宽。**怎么办**：`export NCCL_SOCKET_IFNAME=ib0`（按实际网卡名）；用 `NCCL_DEBUG=INFO` 确认它选的路径。
+- **现象**：TP 组的划分让同一组的 rank 分散在不同机器上。**原因**：进程组的排列顺序错了。**怎么办**：**TP 必须放在 rank 编号的最内层**（相邻 rank 同组），这样 `torchrun` 分配的连续 rank 才会落在同一台机器上。
+- **现象**：切了 TP 之后发现 `n_head` 不能被 `tp` 整除。**原因**：架构设计时没考虑并行度。**怎么办**：这是 [T2.3](../02-model/03-sizing.mdx) DeepDive 提到的约束——`n_head` 和 `ffn_hidden` 都必须能被 `tp` 整除。设计大模型配置时 `n_head` 取 2 的幂最保险。
+:::
+
+<DeepDive title="TP 的通信量推导，以及 1F1B 与交错式调度">
+
+**张量并行切在哪。** Megatron-LM 的经典方案是「列切 + 行切」配对，让每个 Block 只需要两次 all-reduce：
+
+- **MLP**：第一个矩阵按**列**切（每卡算一部分输出维度，无需通信），第二个矩阵按**行**切（每卡算部分和，最后 all-reduce 求和）。
+- **注意力**：Q/K/V 按**头**切（每卡负责几个头，天然独立），输出投影按**行**切，最后 all-reduce。
+
+所以每个 Block 前向 2 次 all-reduce、反向 2 次，共 4 次。每次的通信量是 $B \times T \times d \times 2$ 字节。
+
+对 70B 模型（80 层、$d=8192$）、$B \times T = 4096$：每次 all-reduce 传 64 MB，每步 $80 \times 4 = 320$ 次——**总共 20 GB 的通信量，而且分散在 320 次小通信里**。NVLink（约 600 GB/s）下约 34 ms，InfiniBand（约 50 GB/s）下 400 ms 还不算延迟。这就是「TP 不跨机」的数字依据。
+
+**序列并行为什么和 TP 配对。** TP 之后，归一化层和 dropout 这些**逐元素操作**在每张卡上都是重复计算的（因为它们的输入是 all-reduce 之后的完整张量）。SP 的想法是：在这些地方把序列维也切开，每卡只处理 $T/\text{tp}$ 个位置，把 all-reduce 换成 reduce-scatter + all-gather（通信量相同）。
+
+收益是**激活值显存减少约 $\text{tp}$ 倍**——对长序列训练意义重大。这就是 Korthikanti 等人（2022）的主要贡献之一。
+
+**1F1B 调度。** 朴素的流水线是「所有微批先做完前向，再做反向」（GPipe 式），需要缓存所有微批的激活值，显存压力大。1F1B（one-forward-one-backward）改成「前向一个、反向一个」交替进行，稳态时每段只需缓存 `pp` 个微批的激活——显存降低 `micro_batches / pp` 倍，气泡占比不变。
+
+**交错式（interleaved）流水线。** 把每段再切成 $v$ 个「虚拟段」，一张卡负责不连续的 $v$ 组层。气泡占比从 $\frac{pp-1}{m+pp-1}$ 降到 $\frac{pp-1}{v \cdot m + pp -1}$——$v=2$ 时气泡减半。代价是通信次数变成 $v$ 倍，且实现复杂。**大规模训练（pp ≥ 8）才值得。**
+
+**一个反直觉的结论：并行度的组合不是越「立体」越好。** 3D 并行的每一维都有开销，能用两维解决就别用三维。2026 年的实践趋势是：**中等规模（7B~70B）尽量用 FSDP + 少量 TP**，把 PP 留给真正的超大模型。原因是 PP 的工程复杂度（层均衡、调度、checkpoint 保存）远高于它省下的那点显存。
+
+**关于 MFU 的现实期望。** 3D 并行下 MFU 的经验值：
+
+| 配置 | 典型 MFU（2025-2026 年） |
+| --- | --- |
+| 纯 DP（单机） | 0.40 ~ 0.50 |
+| FSDP ZeRO-2（多机） | 0.35 ~ 0.45 |
+| TP=8 + DP | 0.35 ~ 0.45 |
+| TP=8 + PP=4 + DP | 0.30 ~ 0.42 |
+
+每加一维并行，MFU 大约掉几个百分点。**这是配置 3D 并行时应有的预期**——它不是性能优化，是「跑得动」的手段。
+
+</DeepDive>
+
+:::tip 本节要点
+- 配置口诀四句：**TP 不跨机（≤ 单机卡数）、PP 用来跨机、DP 放最外层、tp × pp × dp = 总卡数**。
+- PP 的硬约束是**微批数 ≥ 4 × pp**（最好 8 倍），否则气泡会吃掉大部分收益；这直接决定 `grad_accum` 的下限。
+- 70B 以下通常 FSDP 就够，**别为了「用上 3D 并行」而增加工程复杂度**——每加一维 MFU 大约掉几个百分点。
+- 架构设计时就要留好并行整除性：`n_head` 和 `ffn_hidden` 必须能被 TP 度整除。
+:::
+
+<Quiz questions={[
+  {
+    q: '你在 4 台 8 卡机器（共 32 卡）上训 70B 模型，打算用 TP=16、PP=1、DP=2。这个配置的致命问题是？',
+    options: [
+      'TP × PP × DP = 32，配置没问题',
+      'TP=16 必然跨机——张量并行每层要通信 2~4 次，跨机延迟累积起来会让训练慢几倍；TP 度不应超过单机卡数 8',
+      'DP=2 太小，梯度噪声大',
+      'PP=1 意味着没有流水线并行，浪费了机器',
+    ],
+    answer: 1,
+    explanation: 'TP 的通信特点是「频繁但每次量小」——70B 模型每步要做 320 次 all-reduce。这种模式对延迟极敏感，NVLink（同机）能承受，InfiniBand（跨机）的延迟会让训练崩溃式变慢。正确配置应是 TP=8（同机内）、PP=2 或 4（跨机）、DP 补齐。',
+  },
+  {
+    q: 'PP=8、梯度累积 16 个微批，流水线气泡占比大约是？',
+    options: [
+      '约 10%，可以接受',
+      '约 30%（(8−1)/(16+8−1) ≈ 30%）——微批数应该 ≥ 4×PP=32 才能把气泡压到 15% 以下',
+      '约 50%',
+      '气泡与微批数无关',
+    ],
+    answer: 1,
+    explanation: '气泡占比 ≈ (pp−1)/(micro_batches + pp−1) = 7/23 ≈ 30%，意味着近三分之一的算力在空转。硬规则是微批数 ≥ 4×pp（这里是 32），此时气泡约 18%；≥ 8×pp（64 个微批）时降到约 10%。这个约束直接决定了 grad_accum 的下限。',
+  },
+  {
+    q: '关于 2026 年 3D 并行的实践趋势，下面哪个说法最准确？',
+    options: [
+      '所有大模型训练都应该用完整的 3D 并行',
+      '中等规模（7B~70B）尽量用 FSDP + 少量 TP，PP 留给真正的超大模型——因为 PP 的工程复杂度（层均衡、调度、checkpoint）远高于它省的显存，且每加一维并行 MFU 都会掉几个百分点',
+      'PP 比 TP 更高效，应该优先使用',
+      '3D 并行是性能优化手段，能提升 MFU',
+    ],
+    answer: 1,
+    explanation: '3D 并行是「让训练跑得动」的手段，不是性能优化——每加一维 MFU 都会下降。PP 的工程负担尤其重：要手工均衡各段负载、要保证微批数足够、checkpoint 保存也更复杂。所以能用两维解决就别用三维，能用 FSDP 解决就别上 PP。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Megatron-LM (Shoeybi et al., 2019)](https://arxiv.org/abs/1909.08053)——张量并行的经典切法。
+- [Efficient Large-Scale Language Model Training (Narayanan et al., 2021)](https://arxiv.org/abs/2104.04473)——3D 并行组合与交错式流水线调度。
+- [Reducing Activation Recomputation (Korthikanti et al., 2022)](https://arxiv.org/abs/2205.05198)——序列并行的提出。
+- 上篇 [4.5 并行策略](/docs/pretraining/parallelism)——三种并行的直觉图解。
+- 下一节 [T4.3 断点续训与确定性](./03-checkpoint.mdx)：跑到第 40 小时机器挂了怎么办。

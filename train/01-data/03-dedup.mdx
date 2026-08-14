@@ -1,0 +1,364 @@
+---
+sidebar_position: 3
+title: T1.3 去重
+description: 精确去重几乎免费，MinHash 近似去重是亿级语料的标准动作——参数怎么配、阈值怎么算、跨源怎么处理。
+---
+
+# T1.3 去重
+
+清洗完的语料还有一个大问题：**同一篇文章可能出现了几百遍**。
+
+一条热门新闻会被上千个站点转载；一段免责声明出现在同一个域名的每一页；一本小说在十几个网站各有一份。这些内容都能通过 T1.2 的质量过滤——它们**质量确实不差**，问题在于重复。
+
+重复的代价很直接：模型会把重复内容背下来（记忆而非泛化），训练算力被浪费，而且重复度高的内容往往正是最没营养的样板文本。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 精确去重<br/>内容哈希，几乎免费"] --> B["2. 算 MinHash 签名<br/>每篇一组指纹"]
+    B --> C["3. LSH 分桶<br/>把可能相似的凑一起"]
+    C --> D["4. 桶内比对<br/>算 Jaccard 相似度"]
+    D --> E["5. 连通分量<br/>相似的聚成簇"]
+    E --> F["6. 每簇留一份<br/>留质量分最高的"]
+    F --> G["7. 评测集去污染<br/>n-gram 命中即删"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 删掉一字不差的重复 | 通常直接掉 15%~30% |
+| 2 | 给每篇文档算一组哈希指纹 | 每篇 128 个整数 |
+| 3 | 把签名切成若干段做哈希分桶 | 候选相似对 |
+| 4 | 只在桶内做精确比对 | 相似对列表 |
+| 5 | 把相似对连成簇 | `dup_cluster` 字段 |
+| 6 | 每簇保留一篇 | 再掉 10%~40% |
+| 7 | 剔除与评测集重叠的文档 | 干净的训练语料 |
+
+## 🧭 方法论
+
+### 两种去重，都要做
+
+| | <Term id="exact-dedup">精确去重</Term> | <Term id="minhash">MinHash 近似去重</Term> |
+| --- | --- | --- |
+| 抓什么 | 一字不差的复制 | 改了几个字、换了标题的转载 |
+| 代价 | 极低（一次哈希 + 一个集合） | 中等（需要分桶和比对） |
+| 典型丢弃量 | 15%~30% | 再丢 10%~40% |
+| 什么时候做 | **永远做** | 网页语料**必须做**；纯书籍/代码可酌情 |
+
+**先精确后近似**，因为精确去重能便宜地砍掉大头，让后面的 MinHash 少处理几亿篇。
+
+### MinHash 是怎么回事（不看公式的版本）
+
+要判断两篇文档相不相似，最朴素的办法是两两比对——十亿篇文档要比 `5e17` 次，不可能。
+
+MinHash 的主意是：**给每篇文档算一个「指纹」，指纹相似度约等于文档相似度**。做法是把文档切成一堆小片段（n-gram），对每个片段算哈希，只留**最小的那个**；换 128 个不同的哈希函数，就得到 128 个数——这就是签名。
+
+数学性质是：**两篇文档的签名在同一位置相同的概率，正好等于它们的 Jaccard 相似度**。于是比对 128 个数就能估出相似度。
+
+但 128 个数两两比还是太贵，所以还有第二招 **LSH（局部敏感哈希）**：把 128 个数切成 `b` 段（每段 `r` 个数，`b × r = 128`），每段做一次哈希丢进桶里。**只要有任意一段完全相同，两篇文档就会落进同一个桶**——只需要比对同桶的文档。
+
+### `b` 和 `r` 怎么选：它们决定了「多相似算重复」
+
+这是本节唯一需要理解的参数关系。给定 `b` 段、每段 `r` 个，两篇 Jaccard 相似度为 `s` 的文档被判为候选的概率是：
+
+`P = 1 - (1 - s^r)^b`
+
+这条曲线是 S 形的，拐点大约在 `s ≈ (1/b)^(1/r)`。实际含义：
+
+| 配置（`num_perm=128`） | 拐点相似度 | 效果 |
+| --- | --- | --- |
+| `b=16, r=8` | ~0.75 | 严格：只有很像的才算重复 |
+| `b=20, r=6`（**常用**） | ~0.72 | 平衡 |
+| `b=32, r=4` | ~0.59 | 宽松：改动较大的转载也会被合并 |
+| `b=64, r=2` | ~0.35 | 过于宽松，会误伤同题材的不同文章 |
+
+判断规则：**先定「多像算重复」（一般 0.7~0.8），再反查 `b` 和 `r`**，而不是随便填一组。
+
+### 去重粒度：文档级 vs 子串级
+
+- **文档级**（本节主线）：整篇比对，实现简单，是标准做法。
+- **子串级**：找出语料中反复出现的长片段（比如那段出现在一百万个页面里的免责声明）逐一删掉。效果更彻底但实现复杂（需要后缀数组），通常只有大规模项目才做。
+
+对本课的规模，**文档级去重 + T1.2 的重复行规则**已经能覆盖绝大部分收益。
+
+:::caution 这个类比在哪里不准确
+把 MinHash 说成「指纹」容易让人以为它像人的指纹一样精确唯一——不是。MinHash 是**概率性估计**：签名相同不代表文档一定相似（碰撞），签名不同也不代表一定不相似（漏检）。128 个哈希函数下，相似度估计的标准误约为 `1/sqrt(128) ≈ 9%`，所以 0.8 和 0.75 这样的差别 MinHash 其实分不清楚。
+
+另一个偏差：指纹听起来是「文档的身份」，但 MinHash 签名只反映**词片段集合的重合度**，完全不管顺序和语义。把一篇文章的段落打乱，MinHash 认为它和原文一模一样；两篇讲同一件事但用词不同的报道，MinHash 认为毫不相干。
+:::
+
+## 💻 核心代码
+
+流程第 1 步，精确去重。因为 T1.1 的 `id` 已经是内容哈希，这一步几乎是白送的：
+
+```python
+# scripts/dedup_exact.py —— 精确去重：内容哈希 + 段落级样板清理
+import json, hashlib
+from collections import Counter
+
+def exact_dedup(in_paths, writer):
+    seen = set()                                   # 生产环境数据量大时换成 RocksDB / 布隆过滤器
+    kept = total = 0
+    for p in in_paths:
+        for line in open(p, encoding="utf-8"):
+            d = json.loads(line)
+            total += 1
+            key = d["id"].split("-", 1)[1]         # id 已是内容 sha256 前缀
+            if key in seen:
+                continue
+            seen.add(key); kept += 1
+            writer.write(json.dumps(d, ensure_ascii=False))
+    print(f"精确去重：{total:,} → {kept:,}（丢弃 {1-kept/total:.1%}）")
+
+def find_boilerplate(in_paths, min_count=1000, min_len=50):
+    """顺带找出全语料级别的样板段落（免责声明、版权尾巴），
+       出现超过 min_count 次的长段落直接从所有文档里删掉。"""
+    cnt = Counter()
+    for p in in_paths:
+        for line in open(p, encoding="utf-8"):
+            for para in json.loads(line)["text"].split("\n"):
+                if len(para) >= min_len:
+                    cnt[hashlib.md5(para.encode()).hexdigest()] += 1
+    return {h for h, c in cnt.items() if c >= min_count}
+```
+
+流程第 2~6 步，MinHash + LSH。这里手写核心逻辑以便看清参数含义（生产环境可以用 `datasketch` 库）：
+
+```python
+# src/data/minhash.py —— MinHash 签名与 LSH 分桶
+import numpy as np, re, json
+from collections import defaultdict
+
+MERSENNE = (1 << 61) - 1
+
+class MinHasher:
+    def __init__(self, num_perm=128, ngram=5, seed=1337):
+        """num_perm：签名长度，128 是标准值（估计误差约 9%）
+           ngram：切片粒度。中文用 5（约 5 个字），英文用词级 5-gram"""
+        self.num_perm, self.ngram = num_perm, ngram
+        rng = np.random.RandomState(seed)
+        # 每个哈希函数是 (a*x + b) mod p 的形式
+        self.a = rng.randint(1, MERSENNE, num_perm, dtype=np.uint64)
+        self.b = rng.randint(0, MERSENNE, num_perm, dtype=np.uint64)
+
+    def _shingles(self, text: str) -> set[int]:
+        t = re.sub(r"\s+", "", text)                       # 中文去空白后按字切
+        grams = {t[i:i+self.ngram] for i in range(len(t) - self.ngram + 1)}
+        return {hash(g) & 0xFFFFFFFF for g in grams}
+
+    def signature(self, text: str) -> np.ndarray:
+        sh = self._shingles(text)
+        if not sh:
+            return np.full(self.num_perm, MERSENNE, dtype=np.uint64)
+        x = np.array(list(sh), dtype=np.uint64)[:, None]   # (n_shingle, 1)
+        # 一次性算出所有哈希函数下的值，取每列最小 → 长度 num_perm 的签名
+        return ((self.a * x + self.b) % MERSENNE).min(axis=0)
+
+
+class LSHIndex:
+    def __init__(self, num_perm=128, bands=20):
+        """bands 决定「多相似算重复」：b=20, r=6 时拐点约 0.72"""
+        assert num_perm % bands == 0, "num_perm 必须能被 bands 整除"
+        self.bands, self.rows = bands, num_perm // bands
+        self.buckets = [defaultdict(list) for _ in range(bands)]
+
+    def add(self, doc_id: str, sig: np.ndarray):
+        for i in range(self.bands):
+            seg = sig[i*self.rows:(i+1)*self.rows].tobytes()
+            self.buckets[i][seg].append(doc_id)
+
+    def candidate_pairs(self):
+        """同桶的文档才需要精确比对——这一步把 O(n²) 降到近似 O(n)"""
+        pairs = set()
+        for band in self.buckets:
+            for ids in band.values():
+                if 1 < len(ids) <= 1000:          # 超大桶多半是垃圾模板，跳过省时间
+                    for i in range(len(ids)):
+                        for j in range(i+1, len(ids)):
+                            pairs.add((ids[i], ids[j]))
+        return pairs
+```
+
+```python
+# scripts/dedup_minhash.py —— 主流程：签名 → 分桶 → 聚簇 → 每簇留一篇
+import json, numpy as np
+from src.data.minhash import MinHasher, LSHIndex
+
+def jaccard(s1, s2):
+    return float((s1 == s2).mean())               # 签名相同位置的比例 ≈ Jaccard
+
+def run(paths, writer, num_perm=128, bands=20, threshold=0.75):
+    mh, lsh = MinHasher(num_perm), LSHIndex(num_perm, bands)
+    sigs, docs = {}, {}
+
+    for p in paths:                                # ① 算签名 + 建索引
+        for line in open(p, encoding="utf-8"):
+            d = json.loads(line)
+            s = mh.signature(d["text"])
+            sigs[d["id"]] = s; docs[d["id"]] = d
+            lsh.add(d["id"], s)
+
+    parent = {k: k for k in sigs}                  # ② 并查集聚簇
+    def find(x):
+        while parent[x] != x: parent[x] = parent[parent[x]]; x = parent[x]
+        return x
+    for a, b in lsh.candidate_pairs():
+        if jaccard(sigs[a], sigs[b]) >= threshold: # 桶内精确比对，过阈值才算重复
+            ra, rb = find(a), find(b)
+            if ra != rb: parent[ra] = rb
+
+    clusters = {}                                  # ③ 每簇留质量分最高的一篇
+    for k in sigs:
+        clusters.setdefault(find(k), []).append(k)
+    kept = 0
+    for root, members in clusters.items():
+        best = max(members, key=lambda i: docs[i].get("quality_score", 0))
+        d = docs[best]
+        d["meta"]["dup_cluster_size"] = len(members)   # 留个记录，方便事后核查
+        writer.write(json.dumps(d, ensure_ascii=False)); kept += 1
+    print(f"MinHash 去重：{len(sigs):,} → {kept:,}（丢弃 {1-kept/len(sigs):.1%}）")
+```
+
+流程第 7 步，评测集去污染。**这一步必须在训练前做，事后无法补救**：
+
+```python
+# scripts/decontaminate.py —— 剔除与评测集重叠的训练文档
+import json
+
+def build_eval_ngrams(eval_files, n=13):
+    """把评测题面切成 13-gram 集合。13 是社区惯用值：
+       短了会误伤常见短语，长了漏检改写过的题目。"""
+    grams = set()
+    for f in eval_files:
+        for line in open(f, encoding="utf-8"):
+            text = json.loads(line)["question"].replace(" ", "")
+            grams |= {text[i:i+n] for i in range(len(text) - n + 1)}
+    return grams
+
+def filter_contaminated(in_path, writer, eval_grams, n=13, max_hits=1):
+    kept = dropped = 0
+    for line in open(in_path, encoding="utf-8"):
+        d = json.loads(line); t = d["text"].replace(" ", "")
+        hits = sum((t[i:i+n] in eval_grams) for i in range(0, len(t) - n, n))
+        if hits >= max_hits:
+            dropped += 1; continue
+        writer.write(line); kept += 1
+    print(f"去污染：丢弃 {dropped:,} 篇（{dropped/(kept+dropped):.2%}）")
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `num_perm` | 签名长度 | 128 | 调到 256 → 估计更准但内存和时间翻倍；64 → 误差升到约 12% | 几乎不用动 |
+| `bands` (`b`) | LSH 分段数 | 20（配 `r=6`） | 调大 → 更宽松、召回更多、误伤更多 | 想改「多像算重复」时 |
+| `rows` (`r`) | 每段长度 | 6 | 与 `b` 联动，`b × r = num_perm` | 同上 |
+| `threshold` | 桶内精确比对的相似度门槛 | 0.75 ~ 0.85 | 调低 → 更激进地删；0.9 以上基本等同精确去重 | 语料重复率高时调低 |
+| `ngram`（shingle） | 切片粒度 | 中文 5 字 / 英文 5 词 | 太小 → 短文档相似度虚高；太大 → 短文档没有片段 | 语料以短文本为主时调小到 3 |
+| 超大桶跳过阈值 | 单桶文档数上限 | 1000 | 不设会因为某个模板桶有百万文档而卡死 | **必须设** |
+| `n`（去污染 n-gram） | 污染检测粒度 | 13 | 调小误伤正常文本；调大漏检改写题 | 评测集是中文时可用 13~20 |
+| 保留策略 | 每簇留哪篇 | 质量分最高 | 也可留最长的 / 最早的 | 有 `quality_score` 就用它 |
+
+**三档配方**：
+
+| | nano | base | scale |
+| --- | --- | --- | --- |
+| 精确去重 | Python `set` | Python `set`（内存约 4GB） | 分布式 KV / 布隆过滤器 |
+| MinHash | 单机单进程，`datasketch` | 单机多进程，按分片并行 | Spark / Ray 分布式 |
+| `num_perm` / `b` / `r` | 64 / 16 / 4 | 128 / 20 / 6 | 128 / 20 / 6 或 256 / 25 / 10 |
+| `threshold` | 0.8 | 0.75 | 0.7（数据多，可以更激进） |
+| 跨源去重 | 不做 | **做**（不同源之间也会重复） | 做，且跨批次做 |
+| 耗时 | 几分钟 | 2~8 小时 | 数天 |
+| 典型总丢弃量 | 20% | 30%~50% | 50%~70% |
+
+:::caution 常见坑
+- **现象**：MinHash 跑了几小时卡在某一步不动。**原因**：某个 LSH 桶里有上百万个文档（通常是「404 页面」或某种模板），桶内两两比对是平方复杂度。**怎么办**：设置超大桶跳过阈值（代码里的 `<= 1000`）；这些超大桶里的内容本来就该整体丢弃。
+- **现象**：去重后发现有意义的内容被删了不少。**原因**：`threshold` 太低或 `ngram` 太小，导致同题材短文被判为重复。**怎么办**：短文本语料把 `ngram` 调小到 3、`threshold` 调高到 0.85；并且**保留 `dup_cluster_size` 字段**，事后能抽查被合并的簇到底像不像。
+- **现象**：分源去重后，跨源仍有大量重复。**原因**：只在每个源内部做了去重。**怎么办**：**必须做跨源去重**——同一篇文章出现在网页源和书籍源是常态。做法是把所有源的签名放进同一个 LSH 索引。
+- **现象**：评测分数高得离谱。**原因**：忘了去污染。**怎么办**：在训练开始前跑 `decontaminate.py`；已经训完才发现的话，唯一的诚实做法是**在报告里注明该基准的分数不可信**，或换一批未污染的评测集。
+- **现象**：内存爆了。**原因**：把所有文档的签名和正文都读进了内存。**怎么办**：签名可以留在内存（1 亿篇 × 128 × 8 字节 ≈ 100GB，仍需分批），但**正文绝对不能留**——只存 id 和文件偏移，需要时再回读。
+:::
+
+<DeepDive title="MinHash 为什么成立，以及 b、r 的选择公式">
+
+**核心定理。** 设两篇文档的 shingle 集合为 $A$、$B$，Jaccard 相似度 $J(A,B) = \frac{|A \cap B|}{|A \cup B|}$。对一个随机哈希函数 $h$，定义 $\text{minhash}(A) = \min_{a \in A} h(a)$。则：
+
+$$
+\Pr[\text{minhash}(A) = \text{minhash}(B)] = J(A, B)
+$$
+
+**直观理解**：考虑 $A \cup B$ 里哈希值最小的那个元素。它落在交集里的概率恰好是 $\frac{|A \cap B|}{|A \cup B|} = J$；而只有当它在交集里时，两边的最小值才相同。
+
+用 $k$ 个独立哈希函数，签名相同位置的比例就是 $J$ 的无偏估计，标准误为 $\sqrt{J(1-J)/k}$。$k=128$、$J=0.5$ 时标准误约 4.4%——这就是「MinHash 分不清 0.75 和 0.8」的原因。
+
+**LSH 的 S 曲线。** 签名切成 $b$ 段、每段 $r$ 行（$br = k$）。某一段完全相同的概率是 $J^r$，$b$ 段全不同的概率是 $(1-J^r)^b$，所以成为候选对的概率：
+
+$$
+P(J) = 1 - (1 - J^{r})^{b}
+$$
+
+这是一条 S 形曲线，拐点（$P = 0.5$ 附近）约在：
+
+$$
+J^* \approx \left(\frac{1}{b}\right)^{1/r}
+$$
+
+**实用做法是反着用这个公式**：先定你想要的 $J^*$（比如 0.75），再在 $br = 128$ 的约束下枚举 $(b, r)$，选拐点最接近的。$b=20, r=6$ 给出 $J^* \approx (1/20)^{1/6} \approx 0.61$（曲线较缓，实际 0.5 概率点更高一些，约 0.72）；$b=16, r=8$ 给出更陡更严格的曲线。
+
+**为什么 threshold 还要再做一次精确比对？** 因为 LSH 只负责「把可能相似的凑到一起」，它的假阳性率不低。桶内用完整签名算一次 Jaccard 估计（128 个数的比对，很便宜），才是真正的判定。少了这一步，误删率会显著上升。
+
+**关于「重复到底有多大危害」的量化证据。** Lee 等人（2022）的实验显示：在去重后的语料上训练，模型逐字复现训练数据的概率下降一个数量级以上，同时留出集困惑度不升反降——也就是说去重**同时**改善了记忆问题和泛化能力。这是少见的「纯赚」操作，所以去重在 2022 年之后成了标准工序。
+
+**子串级去重（ExactSubstr）。** 更彻底的做法是用后缀数组找出语料中所有长度超过阈值（如 50 token）且出现多次的子串，逐一删除。它能抓住「文档整体不重复、但内部含大段重复」的情况（如每篇文章末尾都带的同一段推广文案）。代价是实现复杂、内存开销大，本课不实操，但要知道它的存在——如果你发现模型总在特定位置输出固定的一段话，八成就是这类重复没清干净。
+
+</DeepDive>
+
+:::tip 本节要点
+- 精确去重几乎免费（T1.1 的内容哈希 id 直接可用）且能砍掉 15%~30%，**永远先做**；网页语料再做 MinHash 近似去重。
+- `b` 和 `r` 决定「多相似算重复」：**先定目标相似度（0.7~0.8）再反查参数**，`num_perm=128, b=20, r=6` 是可靠的默认组合。
+- 必须做跨源去重，必须设超大桶跳过阈值，必须保留 `dup_cluster_size` 以便事后核查。
+- 评测集去污染只能在训练前做；忘了做，事后唯一诚实的选择是声明该基准分数不可信。
+:::
+
+<Quiz questions={[
+  {
+    q: '你想让「相似度 0.8 以上算重复」，`num_perm=128`。下面哪组 (b, r) 更接近这个目标？',
+    options: [
+      'b=64, r=2——分段多，召回高',
+      'b=16, r=8——每段更长，曲线更陡更严格，拐点更接近 0.8',
+      'b=128, r=1——每个哈希单独分桶最精确',
+      'b 和 r 只影响速度，不影响判定阈值',
+    ],
+    answer: 1,
+    explanation: '拐点约在 (1/b)^(1/r)：b=16,r=8 给出较高且陡峭的拐点，接近 0.75~0.8；b=64,r=2 的拐点只有约 0.35，会把大量不相似的文档拉进候选；b=128,r=1 更是等于「任一哈希相同就算候选」，几乎全是假阳性。b 和 r 直接决定判定的相似度门槛，不只是速度。',
+  },
+  {
+    q: 'MinHash 去重跑到一半卡住不动，最可能的原因是？',
+    options: [
+      '哈希函数选得不好，需要换种子',
+      '某个 LSH 桶里有上百万个文档（通常是模板页），桶内两两比对是平方复杂度；应设置超大桶跳过阈值',
+      '内存不足触发了交换分区',
+      'num_perm 设得太大',
+    ],
+    answer: 1,
+    explanation: '这是 MinHash 最经典的性能陷阱：语料里的模板页（404、登录页、导航页）会挤进同一个桶，几百万文档两两比对就是几万亿次操作。标准解法是给桶设上限（如 1000），超过就跳过——这些超大桶里的内容本来也该整体丢弃。',
+  },
+  {
+    q: '关于评测集去污染，下面哪个说法正确？',
+    options: [
+      '训练完发现污染了，可以通过在评测时排除相关题目来修正',
+      '它必须在训练前完成——训练过的模型无法「忘掉」已经学进去的题目，事后只能声明该基准分数不可信',
+      '只要评测集是私有的就不需要去污染',
+      '污染只影响选择题类基准，不影响生成任务',
+    ],
+    answer: 1,
+    explanation: '模型参数里已经记住的东西无法事后剔除。排除相关题目会改变基准的构成，使分数不再可与他人比较。私有评测集同样可能与公开语料重叠（题目来源本就是公开材料）。生成任务同样会被污染影响——模型可能背下了参考答案。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Deduplicating Training Data Makes Language Models Better (Lee et al., 2022)](https://arxiv.org/abs/2107.06499)——去重同时改善记忆和泛化的量化证据。
+- [datasketch 文档](https://ekzhu.github.io/datasketch/minhash.html)——生产可用的 MinHash / LSH 实现，含 `b`、`r` 自动求解。
+- 上篇 [7.2 评测的陷阱](/docs/evaluation/pitfalls)——数据污染为什么让分数失真。
+- 下一节 [T1.4 训练自己的分词器](./04-tokenizer.mdx)：数据干净了，该决定「一个 token 装多少字」。

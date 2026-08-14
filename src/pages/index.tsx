@@ -21,6 +21,11 @@ const FEATURES: {icon: string; title: string; desc: string}[] = [
     title: '从零到 RLHF 的完整地图',
     desc: '预备数学 → 神经网络 → Transformer → 预训练 → SFT/RLHF → 推理部署 → 评测，一条主线讲完大模型的完整生产流水线。',
   },
+  {
+    icon: '🛠️',
+    title: '看懂之后，动手训一个',
+    desc: '实战篇 31 节课，每节都是「流程图 + 方法论 + 核心代码 + 参数配置表」：学习率填多少、显存不够砍什么、多卡怎么配——把原理变成手艺。',
+  },
 ];
 
 const CHAPTERS: {n: string; title: string; desc: string; href: string; done: boolean}[] = [
@@ -61,6 +66,19 @@ const AGENT_CHAPTERS: {n: string; title: string; desc: string; href: string; don
   {n: '附录', title: '实战路线', desc: '100 行代码写一个 Agent；框架地图', href: '/agents/appendix', done: true},
 ];
 
+const TRAIN_CHAPTERS: {n: string; title: string; desc: string; href: string; done: boolean}[] = [
+  {n: 'T0', title: '开工准备', desc: '课程总纲、环境工具链、显存/算力/时间三本账', href: '/train/kickoff', done: true},
+  {n: 'T1', title: '数据工程', desc: '采集、清洗、去重、训自己的分词器', href: '/train/data', done: true},
+  {n: 'T2', title: '模型实现', desc: '手写 GPT、RMSNorm/SwiGLU/RoPE/GQA、参数量与 FLOPs', href: '/train/model', done: true},
+  {n: 'T3', title: '预训练主循环', desc: '数据加载、训练循环、学习率、优化器、混合精度', href: '/train/pretrain-loop', done: true},
+  {n: 'T4', title: '规模化与稳定性', desc: 'DDP/FSDP、3D 并行、断点续训、监控与事故处置', href: '/train/scaling', done: true},
+  {n: 'T5', title: '中期训练', desc: '继续预训练灌领域知识、长上下文扩展', href: '/train/midtrain', done: true},
+  {n: 'T6', title: '后训练', desc: 'SFT、LoRA/QLoRA、奖励模型、DPO、GRPO', href: '/train/posttrain', done: true},
+  {n: 'T7', title: '评测与迭代', desc: '曲线诊断、下游评测、消融实验方法论', href: '/train/eval', done: true},
+  {n: 'T8', title: '交付上线', desc: '导出合并、量化打包、部署自测、总配方', href: '/train/ship', done: true},
+  {n: '附录', title: '速查手册', desc: '全部超参速查、报错急救、工具地图', href: '/train/appendix', done: true},
+];
+
 const PATHS: {icon: string; who: string; how: string}[] = [
   {
     icon: '🎒',
@@ -77,6 +95,11 @@ const PATHS: {icon: string; who: string; how: string}[] = [
     who: '工程师 / 从业者',
     how: '直接跳到感兴趣的章节（预训练、RLHF、推理优化），把交互实验当作给别人讲解时的演示工具。',
   },
+  {
+    icon: '🛠️',
+    who: '想真的训一个模型',
+    how: '直接进实战篇：31 节课带着走完数据、预训练、后训练、部署全流程，每节都有能跑的代码和参数配置表。没有集群就走「nano 档」，单卡也能全程跟做。',
+  },
 ];
 
 function Hero() {
@@ -87,9 +110,11 @@ function Hero() {
           大模型是怎么<span className={styles.heroAccent}>炼成</span>的
         </Heading>
         <p className={styles.heroSubtitle}>
-          三部曲全部完稿：上篇讲大模型怎么炼成，中篇讲怎么给它接上你的知识（RAG），下篇拆开智能体怎么办事。
+          三部曲讲清原理：上篇讲大模型怎么炼成，中篇讲怎么给它接上你的知识（RAG），下篇拆开智能体怎么办事。
           <br />
-          双轨难度 · 42 个动手实验 · 中文原创 · 完全开源
+          新增<b>实战篇</b>：31 节课，带你从装环境一路训到部署上线。
+          <br />
+          双轨难度 · 动手实验 · 中文原创 · 完全开源
         </p>
         <div className={styles.heroButtons}>
           <Link className="button button--primary button--lg" to="/docs/intro">
@@ -100,6 +125,9 @@ function Hero() {
           </Link>
           <Link className="button button--primary button--lg" to="/agents/intro">
             🤖 下篇 · 智能体
+          </Link>
+          <Link className="button button--primary button--lg" to="/train/intro">
+            🛠️ 实战篇 · 训练营
           </Link>
           <Link
             className="button button--secondary button--outline button--lg"
@@ -201,6 +229,32 @@ export default function Home(): ReactNode {
             </Heading>
             <div className={styles.chapterGrid}>
               {AGENT_CHAPTERS.map((c) => (
+                <Link key={c.n} to={c.href} className={styles.chapterCard}>
+                  <div className={styles.chapterHead}>
+                    <span className={styles.chapterNo}>{c.n}</span>
+                    <span className={c.done ? styles.badgeDone : styles.badgeWip}>
+                      {c.done ? '✅ 可阅读' : '🚧 规划中'}
+                    </span>
+                  </div>
+                  <div className={styles.chapterTitle}>{c.title}</div>
+                  <div className={styles.chapterDesc}>{c.desc}</div>
+                </Link>
+              ))}
+            </div>
+          </div>
+        </section>
+
+        <section className={clsx(styles.section, styles.sectionAlt)}>
+          <div className="container">
+            <Heading as="h2" className={styles.sectionTitle}>
+              🛠️ 实战篇 · 从 0 训一个大模型（31 节 · 已完稿）
+            </Heading>
+            <p className={styles.sectionLead}>
+              前三篇讲原理，这一篇讲手艺：每节固定「🔄 流程 → 🧭 方法论 → 💻 核心代码 → 🎛️ 参数配置」四段，
+              把「学习率填多少、显存不够砍什么、多卡怎么配」一个个写成表。没有集群也能跟做——每节都有单卡可跑的 nano 档配方。
+            </p>
+            <div className={styles.chapterGrid}>
+              {TRAIN_CHAPTERS.map((c) => (
                 <Link key={c.n} to={c.href} className={styles.chapterCard}>
                   <div className={styles.chapterHead}>
                     <span className={styles.chapterNo}>{c.n}</span>

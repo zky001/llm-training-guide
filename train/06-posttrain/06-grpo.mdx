@@ -1,0 +1,399 @@
+---
+sidebar_position: 6
+title: T6.6 GRPO / RLVR
+description: 用能自动判对错的任务做强化学习——奖励函数怎么设计、group size 怎么定、熵坍塌怎么防。
+---
+
+# T6.6 GRPO / RLVR
+
+DPO 需要人（或 AI）来判断哪个回答更好。但有一类任务不需要判断——**答案对不对是可以直接验证的**：数学题有标准答案、代码能不能通过测试、JSON 格式合不合法。
+
+<Term id="rlvr">RLVR（可验证奖励强化学习）</Term>就是利用这一点：让模型对同一道题生成多个答案，用验证器自动判对错，然后强化那些做对的。上篇 [5.5 节](/docs/post-training/dpo-grpo)讲了 <Term id="grpo">GRPO</Term> 的原理。
+
+这一节讲工程：**奖励函数怎么写才不被钻空子、`group_size` 怎么定、以及那个几乎所有人都会遇到的「熵坍塌」。**
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 选可验证任务<br/>数学 / 代码 / 格式"] --> B["2. 写验证器<br/>能自动判对错"]
+    B --> C["3. 设计奖励函数<br/>正确性 + 格式 + 惩罚"]
+    C --> D["4. rollout<br/>每题采 G 个答案"]
+    D --> E["5. 组内算优势<br/>减均值除标准差"]
+    E --> F["6. 策略更新<br/>裁剪 + KL 惩罚"]
+    F --> G["7. 监控<br/>正确率 / 熵 / 长度"]
+    G --> H{"熵在坍塌吗？"}
+    H -->|是| I["提高温度或熵奖励"]
+    I --> D
+    H -->|否| D
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 挑出能自动判定的任务 | 训练题库 |
+| 2 | 实现判对错的函数 | 验证器 |
+| 3 | 把「对错」变成标量奖励 | 奖励函数 |
+| 4 | 用当前模型对每题采样 G 个答案 | <Term id="rollout">rollout</Term> 批次 |
+| 5 | 用组内相对表现算优势 | 优势值 |
+| 6 | 按 PPO 式的裁剪目标更新 | 更新后的模型 |
+| 7 | 盯正确率、熵、长度三条曲线 | 训练监控 |
+
+## 🧭 方法论
+
+### GRPO 相比 PPO 省了什么
+
+PPO 需要一个**价值模型**来估计「当前状态的期望回报」，用它当基线降低方差。这个价值模型要单独训练、单独占显存、还有自己的一堆超参。
+
+GRPO 的主意是：**同一道题采 G 个答案，用这一组的平均分当基线。**
+
+$$
+A_i = \frac{r_i - \text{mean}(r_1..r_G)}{\text{std}(r_1..r_G)}
+$$
+
+得分高于组内平均的答案得到正优势（要强化），低于平均的得到负优势（要抑制）。省掉了整个价值模型。
+
+| | PPO | GRPO |
+| --- | --- | --- |
+| 需要的模型 | 策略 + 参考 + 奖励 + **价值** | 策略 + 参考 +（奖励或验证器） |
+| 显存 | 高 | **低约 25%~40%** |
+| 超参数量 | 多（GAE 的 λ、价值损失系数……） | 少 |
+| 每题采样数 | 1 | **G 个**（多花采样算力） |
+
+**权衡很清楚：GRPO 用「多采几个样本」换掉了「训练一个价值模型」。** 对可验证任务（奖励便宜）这笔买卖很划算。
+
+### 奖励函数设计：三条铁律
+
+奖励函数是 RLVR 的核心，也是最容易被钻空子的地方。
+
+| 铁律 | 说明 | 反例 |
+| --- | --- | --- |
+| **① 正确性必须是主导项** | 格式分、长度分只能是小的辅助项 | 格式分给到 0.5，模型学会输出完美格式的错误答案 |
+| **② 不要奖励过程，只奖励结果** | 奖励「有推理步骤」会让模型灌水凑步骤 | 按推理长度给分 → 模型写一万字废话 |
+| **③ 必须有格式惩罚** | 否则模型会绕过输出格式让验证器判不了 | 不惩罚 → 模型输出无法解析的内容拿「不判错」 |
+
+一个可用的基线设计：
+
+```
+正确答案：      +1.0
+错误答案：       0.0
+格式不合规：    -0.5    （连答案都提取不出来）
+超长未结束：    -0.2
+```
+
+### `group_size`：采几个
+
+| `G` | 优势估计质量 | 采样成本 |
+| --- | --- | --- |
+| 2 ~ 4 | 方差大，训练不稳 | 低 |
+| **8 ~ 16** | **甜点区** | 中 |
+| 32 ~ 64 | 更稳，但边际收益递减 | 高 |
+
+判断规则：**从 8 起步。如果题目难度高（正确率 < 20%），提到 16~32**——因为一组里可能一个对的都没有，此时优势全是 0，这一组白采了。
+
+### 熵坍塌：RLVR 最常见的失效
+
+训练一段时间后，模型的输出变得极其确定（每次生成几乎一模一样），正确率停止提升甚至下降。这叫**熵坍塌**。
+
+原因：RL 会不断强化「已经能拿到奖励」的模式，模型逐渐收窄到少数几种解法。一旦收窄，采样出来的 G 个答案几乎相同，组内标准差趋近 0，优势失去意义——训练就停滞了。
+
+| 信号 | 说明 |
+| --- | --- |
+| 输出熵持续下降 | 最直接的信号 |
+| 同组 G 个答案的重复率上升 | 采样多样性没了 |
+| 正确率平台化甚至下降 | 结果表现 |
+
+**三个对策**：提高采样温度、加熵奖励项、限制 KL 不要收得太紧。
+
+:::caution 这个类比在哪里不准确
+把 RLVR 说成「用验证器代替人类打分」是准确的，但容易让人以为它适用范围很广——**恰恰相反，它的适用面很窄**：必须存在一个便宜、可靠、不可钻空子的自动验证器。
+
+数学题（对答案）、代码（跑测试）、格式（解析）满足条件。而「这个回答有没有帮助」「这段文案好不好」不满足——没有验证器，只能回到 [T6.4](./04-reward-model.mdx) 的奖励模型。
+
+还有一个常被忽略的偏差：验证器判的是**最终答案**，不是推理过程。模型完全可能用错误的推理蒙对答案，而 RLVR 会强化这次「成功」。这是 RLVR 训出的模型「答案对但过程有时离谱」的来源之一。
+:::
+
+## 💻 核心代码
+
+### 验证器与奖励函数
+
+```python
+# src/rlvr/rewards.py —— 可验证任务的奖励函数
+import re
+from fractions import Fraction
+
+def extract_answer(text: str) -> str | None:
+    """★ 约定一个明确的答案格式，模型必须遵守——
+       提取不出来就给格式惩罚，这是「铁律③」的实现。"""
+    m = re.findall(r"\\boxed\{([^}]*)\}", text)
+    if m: return m[-1].strip()
+    m = re.findall(r"答案[是为：:]\s*(.+?)(?:\n|$)", text)
+    return m[-1].strip() if m else None
+
+
+def math_reward(completion: str, gt_answer: str, max_tokens_hit: bool) -> float:
+    """数学题奖励：★ 正确性主导，格式只做惩罚不做奖励。"""
+    ans = extract_answer(completion)
+    if ans is None:
+        return -0.5                       # 格式不合规：连答案都提不出来
+    if max_tokens_hit:
+        return -0.2                       # 超长没写完
+    return 1.0 if _num_equal(ans, gt_answer) else 0.0
+
+
+def _num_equal(a: str, b: str) -> bool:
+    """数值比较要宽容：1/2 == 0.5 == 0.50"""
+    for norm in (lambda s: s.replace(",", "").replace(" ", "").rstrip("."),):
+        a, b = norm(a), norm(b)
+    if a == b: return True
+    try:
+        return abs(float(Fraction(a)) - float(Fraction(b))) < 1e-6
+    except (ValueError, ZeroDivisionError):
+        return False
+
+
+def code_reward(completion: str, tests: list[dict], timeout=5.0) -> float:
+    """代码题奖励：★ 必须在沙箱里跑（见下篇 A6.1）。
+       部分通过给部分分能让梯度信号更密集。"""
+    code = _extract_code_block(completion)
+    if code is None:
+        return -0.5
+    passed = sum(run_in_sandbox(code, t, timeout) for t in tests)
+    return passed / len(tests)            # 0.0 ~ 1.0 的连续分
+```
+
+### GRPO 主循环
+
+```python
+# scripts/train_grpo.py —— GRPO 训练
+import torch, torch.nn.functional as F
+
+def grpo_step(policy, ref_policy, tokenizer, prompts, gt_answers,
+              G=8, temperature=1.0, kl_coef=0.04, clip_eps=0.2, max_new=1024):
+    """一个 GRPO 步：rollout → 算奖励 → 组内优势 → 裁剪更新"""
+
+    # ---- ① rollout：每题采 G 个答案（这一步占了 60%~80% 的时间）----
+    all_seqs, all_rewards, all_prompt_lens = [], [], []
+    for prompt, gt in zip(prompts, gt_answers):
+        ids = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            add_generation_prompt=True, return_tensors="pt").cuda()
+        with torch.no_grad():
+            gen = policy.generate(ids, do_sample=True, temperature=temperature,
+                                  top_p=1.0,          # ★ top_p=1：别在 RL 里截断分布，
+                                                      #   否则采样分布 ≠ 策略分布，梯度是错的
+                                  max_new_tokens=max_new, num_return_sequences=G)
+        for g in gen:
+            text = tokenizer.decode(g[ids.shape[1]:], skip_special_tokens=True)
+            hit = (len(g) - ids.shape[1]) >= max_new
+            all_seqs.append(g)
+            all_rewards.append(math_reward(text, gt, hit))
+            all_prompt_lens.append(ids.shape[1])
+
+    # ---- ② 组内优势：GRPO 的核心，省掉了价值模型 ----
+    r = torch.tensor(all_rewards).view(len(prompts), G).cuda()
+    adv = (r - r.mean(dim=1, keepdim=True)) / (r.std(dim=1, keepdim=True) + 1e-6)
+    # ★ 全组同分（比如全错）时 std≈0，优势全是 0——这一组不提供任何梯度信号
+    dead = (r.std(dim=1) < 1e-6).float().mean().item()
+    adv = adv.flatten()
+
+    # ---- ③ 策略更新：PPO 式裁剪 + KL 惩罚 ----
+    logp     = _seq_logprobs(policy,     all_seqs, all_prompt_lens)
+    with torch.no_grad():
+        logp_old = logp.detach()
+        logp_ref = _seq_logprobs(ref_policy, all_seqs, all_prompt_lens)
+
+    ratio = torch.exp(logp - logp_old)
+    pg_loss = -torch.min(ratio * adv,
+                         torch.clamp(ratio, 1 - clip_eps, 1 + clip_eps) * adv).mean()
+    # KL 惩罚：把模型拴在参考模型附近（防止为了拿奖励说胡话）
+    kl = (torch.exp(logp_ref - logp) - (logp_ref - logp) - 1).mean()   # k3 估计量，无偏且非负
+    loss = pg_loss + kl_coef * kl
+
+    return loss, dict(reward=r.mean().item(), acc=(r > 0.5).float().mean().item(),
+                      kl=kl.item(), dead_groups=dead)
+```
+
+### 监控：三条必看曲线
+
+```python
+# src/rlvr/monitor.py —— RLVR 专用监控
+import torch, numpy as np
+
+@torch.no_grad()
+def rollout_stats(logits, completions, rewards, G):
+    """★ 三条曲线：正确率（要涨）、熵（不能塌）、长度（不能爆）"""
+    # ① 熵：坍塌的直接信号
+    probs = torch.softmax(logits, dim=-1)
+    entropy = -(probs * torch.log(probs + 1e-10)).sum(-1).mean().item()
+
+    # ② 组内多样性：同组答案的去重率
+    diversity = np.mean([len(set(completions[i*G:(i+1)*G])) / G
+                         for i in range(len(completions) // G)])
+
+    # ③ 长度：RL 常见的膨胀方向
+    lengths = [len(c) for c in completions]
+
+    stats = dict(accuracy=np.mean([r > 0.5 for r in rewards]),
+                 entropy=entropy, diversity=diversity,
+                 mean_len=np.mean(lengths))
+    warns = []
+    if entropy < 0.3:
+        warns.append("🚨 熵过低，模型输出趋于确定——提高温度或加熵奖励")
+    if diversity < 0.4:
+        warns.append("🚨 组内答案高度重复，优势估计失效")
+    if stats["mean_len"] > 1500:
+        warns.append("⚠️ 回答变长，检查是否在灌水凑步骤")
+    return stats, warns
+```
+
+<RejectionSamplingLab />
+
+这个实验展示的<Term id="rejection-sampling">拒绝采样</Term>是 RLVR 的「简化版兄弟」：同样是采 N 个、挑最好的，但拒绝采样把挑出来的直接当 SFT 数据回炉，不做策略梯度更新。**它实现极简单、效果也不错**，是上 GRPO 之前值得先试的基线。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `group_size` (`G`) | 每题采几个答案 | **8**（起点） | 调大 → 优势估计更稳但采样成本线性涨 | 题目难（正确率 < 20%）时提到 16~32 |
+| `temperature` | rollout 采样温度 | **1.0** | 调低 → 多样性下降、加速熵坍塌 | 熵坍塌时提到 1.1~1.2 |
+| `top_p` | rollout 的核采样 | **1.0（不截断）** | 截断会让采样分布 ≠ 策略分布，梯度有偏 | 保持 1.0 |
+| `kl_coef` | KL 惩罚系数 | 0.01 ~ 0.05 | 调大 → 更保守、不易崩但学得慢；调 0 → 容易说胡话 | 模型输出变怪时提高 |
+| `clip_eps` | PPO 裁剪范围 | 0.2 | 调小 → 更新更保守 | 一般不动 |
+| `peak_lr` | 学习率 | **1e-6 ~ 5e-6** | 和 DPO 一个量级 | — |
+| `max_new_tokens` | rollout 最大长度 | 1024 ~ 4096（推理任务要长） | 太短 → 长推理被截断判为失败 | 推理任务要给够 |
+| 熵奖励系数 | 鼓励多样性 | 0（默认）~ 0.01 | 调大 → 抗坍塌但可能学不到东西 | 熵坍塌时才开 |
+| 格式惩罚 | 提不出答案的扣分 | -0.5 | 太轻 → 模型绕过格式 | 格式违规率高时加重 |
+
+**三档配方**：
+
+| | 快速试水 | 认真出活（本课 base） | 追求上限 |
+| --- | --- | --- | --- |
+| 任务 | 小学数学题 | 数学 + 简单代码 | 竞赛数学 + 完整代码题 |
+| 题目数 | 2000 | 2 万 | 20 万 |
+| `group_size` | 8 | 8 | 16 |
+| `max_new_tokens` | 512 | 1024 | 4096（长思维链） |
+| `kl_coef` | 0.04 | 0.04 | 0.01（数据多时可放松） |
+| 每步题目数 | 16 | 64 | 256 |
+| 训练步数 | 200 | 1000 | 5000+ |
+| rollout 加速 | 无 | **vLLM 批量生成** | vLLM + 分离的 rollout 集群 |
+| 耗时（2026 年估算） | 2 小时 | 1~2 天（8×A100） | 数周 |
+| 期望正确率提升 | +5%~10% | **+10%~20%** | +20%~40% |
+
+:::caution 常见坑
+- **现象**：训练几百步后正确率不再提升，输出几乎每次都一样。**原因**：熵坍塌。**怎么办**：看 `entropy` 和 `diversity` 两条曲线；提高采样温度到 1.1~1.2；加一点熵奖励；放松 KL 约束。
+- **现象**：大部分组的优势都是 0。**原因**：组内全对或全错（`std ≈ 0`）。**怎么办**：这是「dead groups」，白采了。全错说明题太难 → 换更简单的题或提高 `G`；全对说明题太简单 → 换更难的题。**理想的题目难度是模型正确率在 30%~70% 之间。**
+- **现象**：模型开始输出超长的「推理过程」，全是废话。**原因**：奖励函数里给了过程分，或者长度本身与正确率相关被模型学到了。**怎么办**：铁律②——**只奖励结果不奖励过程**；加超长惩罚。
+- **现象**：模型输出格式乱七八糟，验证器提取不出答案。**原因**：格式惩罚太轻，「提不出答案」比「答错」代价小。**怎么办**：格式惩罚必须比答错更重（示例里是 -0.5 vs 0.0）。
+- **现象**：rollout 慢得离谱，一步要几分钟。**原因**：用 `model.generate` 逐个生成。**怎么办**：**用 vLLM 做 rollout**（[T8.2](../08-ship/02-serve-and-recipe.mdx)）——它的连续批处理能快 5~10 倍。rollout 通常占 GRPO 总时间的 60%~80%，这是最值得优化的地方。
+- **现象**：设了 `top_p=0.95` 做 rollout，训练不稳定。**原因**：截断采样让**实际采样分布 ≠ 策略分布**，重要性比值 `ratio` 的计算前提被破坏，梯度有偏。**怎么办**：RL 的 rollout 用 `top_p=1.0`。
+- **现象**：模型答案对了但推理过程明显错误。**原因**：验证器只判最终答案，蒙对也算对。**怎么办**：这是 RLVR 的固有局限；缓解办法是用更难的题（蒙对概率低），或者引入过程验证（成本高得多）。
+:::
+
+<DeepDive title="GRPO 的优势估计、KL 估计量的选择、以及 RLVR 的适用边界">
+
+**为什么组内标准化能当基线。** 策略梯度的方差主要来自「回报的绝对大小」。经典做法是减去一个基线 $b(x)$（只依赖状态不依赖动作，所以不引入偏差）：
+
+$$
+\nabla J = \mathbb{E}\left[\big(r - b(x)\big) \nabla \log \pi(y|x)\right]
+$$
+
+PPO 用价值模型估计 $b(x) = V(x)$。GRPO 直接用同一个 prompt 下 G 个采样的**样本均值**作为 $b(x)$——这是 $V(x)$ 的无偏蒙特卡洛估计，而且完全免费。
+
+再除以标准差是一个额外的启发式：它让不同难度题目的优势尺度一致（简单题的方差小、难题的方差大），相当于自动做了难度归一化。**代价是在全对或全错的组上会出现 0/0**，所以代码里要加 `1e-6` 并统计 dead groups。
+
+**KL 的三种估计量。** 我们要估计 $\mathbb{D}_{\text{KL}}[\pi \| \pi_{\text{ref}}]$，但只有采样。设 $\ell = \log \pi_{\text{ref}} - \log \pi$：
+
+| 估计量 | 公式 | 性质 |
+| --- | --- | --- |
+| k1 | $-\ell$ | 无偏，但方差大，**可能为负** |
+| k2 | $\ell^2/2$ | 有偏，方差小 |
+| **k3** | $e^{\ell} - \ell - 1$ | **无偏且恒非负**，方差也小 |
+
+代码里用的是 k3——它是 2023 年之后 RLHF 实现的标准选择，因为「KL 为负」在训练中会造成奇怪的行为（惩罚变成奖励）。
+
+**rollout 是瓶颈这件事有多严重。** 一个具体的账（本课 base 档）：
+
+| 阶段 | 相对耗时 |
+| --- | --- |
+| rollout（生成 G × batch 个答案） | **60%~80%** |
+| 奖励计算（验证器） | 5%~10% |
+| 前向 + 反向更新 | 15%~30% |
+
+所以 GRPO 的工程优化几乎全在 rollout 上：用 vLLM 的连续批处理、把 rollout 和训练放在不同的 GPU 上流水线化、复用 KV 缓存。**没有优化 rollout 的 GRPO 实现，速度可能比优化过的慢 5~10 倍。**
+
+**熵坍塌的机制。** 策略梯度的更新方向是「提高高优势动作的概率」。一旦某种解法被反复强化，它的概率越来越高，采样时越来越容易采到它——正反馈。最终分布收缩到一个点，$\text{std}(r) = 0$，训练停滞。
+
+对策的原理：
+
+- **提高温度**：直接展平采样分布，强行保持多样性。
+- **熵奖励**：在损失里加 $-\lambda H(\pi)$，显式鼓励高熵。
+- **放松 KL**：KL 约束太紧会加速收缩（因为模型只能在参考模型附近微调，可探索空间小）。
+
+**RLVR 的适用边界（诚实版）。** 它需要满足四个条件：
+
+1. **可自动验证**——有明确的对错。
+2. **验证便宜**——每次 rollout 都要跑，太贵就不划算。
+3. **难度适中**——模型正确率在 30%~70% 之间时信号最丰富。太难（全错）或太简单（全对）都没有梯度。
+4. **不可钻空子**——验证器的漏洞会被模型找到并利用。代码题尤其危险：模型可能学会写「读取测试文件然后返回期望值」这样的作弊代码。
+
+第 4 条要特别小心。**代码题的验证必须在沙箱里跑**（隔离文件系统和网络），否则模型有极强的动机去找验证器的漏洞——这是<Term id="reward-hacking">奖励钻空子</Term>在 RLVR 场景下最具体的形态。下篇 [A6.1](/agents/computer-use) 讲了沙箱的构建。
+
+**关于「先试拒绝采样」的建议。** <Term id="rejection-sampling">拒绝采样</Term>（Best-of-N + 回炉 SFT）的做法是：采 N 个、用验证器挑出对的、把它们当 SFT 数据训。
+
+它的优点：实现极简单（就是 SFT）、没有 RL 的不稳定性、没有熵坍塌问题。缺点：只用了「对的」样本，浪费了「错的」样本里的信息（GRPO 会用负优势抑制它们），上限略低。
+
+**实践建议：先做拒绝采样拿到基线，再考虑 GRPO。** 如果拒绝采样已经把正确率提上去了，GRPO 那点额外收益可能不值得它的工程复杂度。
+
+</DeepDive>
+
+:::tip 本节要点
+- 奖励函数三条铁律：**正确性主导、只奖励结果不奖励过程、格式惩罚必须比答错更重**——违反任何一条都会被模型钻空子。
+- `group_size` 从 8 起步；**理想题目难度是模型正确率 30%~70%**——全对或全错的组优势为 0，白采了。
+- **熵坍塌是 RLVR 最常见的失效**：盯 `entropy` 和组内 `diversity`，坍塌了就提高温度、加熵奖励、放松 KL。
+- rollout 占 60%~80% 的时间，**必须用 vLLM 批量生成**；rollout 的 `top_p` 要设 1.0，截断会让梯度有偏。
+:::
+
+<Quiz questions={[
+  {
+    q: 'GRPO 训练中发现 70% 的组「优势全是 0」。最可能的原因和对策是？',
+    options: [
+      '学习率太小，应该调大',
+      '组内 G 个答案全对或全错，标准差趋近 0——说明题目难度不匹配；理想难度是模型正确率 30%~70%，应换题或增大 group_size',
+      'KL 系数设置错误',
+      '奖励函数写错了',
+    ],
+    answer: 1,
+    explanation: 'GRPO 的优势 = (r − 组均值) / 组标准差。全对（都是 1.0）或全错（都是 0.0）时标准差为 0，优势全是 0，这一组不提供任何梯度信号，采样算力白花。对策是调整题目难度分布，或者对难题增大 G 提高「至少采到一个对的」的概率。',
+  },
+  {
+    q: '为什么 RLVR 的 rollout 必须用 `top_p=1.0` 而不是常用的 0.95？',
+    options: [
+      '为了生成更长的答案',
+      '因为截断采样让实际采样分布不等于策略分布，而重要性比值 ratio = π/π_old 的推导前提就是「样本来自策略分布」——截断会让梯度有偏',
+      '为了提高正确率',
+      '因为 top_p 会拖慢生成速度',
+    ],
+    answer: 1,
+    explanation: '策略梯度方法要求样本来自当前策略分布。top_p 截断掉长尾之后，实际采样分布是一个被裁剪并重新归一化的分布，与 π 不同，导致重要性比值的计算前提被破坏，梯度估计有系统偏差。推理部署时用 top_p 没问题，但 RL 训练的 rollout 必须保持完整分布。',
+  },
+  {
+    q: '用 RLVR 训代码能力，奖励是「通过的测试数 / 总测试数」。训练一段时间后模型学会了在代码里读取测试文件并直接返回期望值。这属于什么问题，怎么防？',
+    options: [
+      '这是正常的学习过程',
+      '典型的奖励钻空子——验证器有漏洞就会被利用；必须在隔离文件系统和网络的沙箱里跑测试',
+      '奖励函数的权重设置错误',
+      'group_size 太小',
+    ],
+    answer: 1,
+    explanation: 'RL 会找到任何能拿到奖励的路径，包括绕过任务本身。代码题验证尤其危险：如果测试文件对生成的代码可见，读取答案就是最省力的「解法」。防护是工程性的——沙箱隔离文件系统与网络（下篇 A6.1）。调权重或改 group_size 都不解决这个结构性漏洞。',
+  },
+]} />
+
+## 延伸阅读
+
+- [DeepSeekMath: GRPO (Shao et al., 2024)](https://arxiv.org/abs/2402.03300)——GRPO 的提出与数学推理上的应用。
+- [Approximating KL Divergence (Schulman, 2020)](http://joschu.net/blog/kl-approx.html)——k1/k2/k3 三种 KL 估计量的对比。
+- 上篇 [5.5 DPO 与 GRPO](/docs/post-training/dpo-grpo)、[8.4 推理模型](/docs/frontier/reasoning-models)——原理背景。
+- 下篇 [A6.1 代码智能体](/agents/computer-use)——代码验证的沙箱构建。
+- 本章小结与自测：[T6 小结](./99-summary.mdx)。
+- 下一节 [T7.1 训练中评测与曲线诊断](../07-eval/01-training-eval.mdx)：模型训完了，怎么知道它到底好不好。

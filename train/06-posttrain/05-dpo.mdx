@@ -1,0 +1,377 @@
+---
+sidebar_position: 5
+title: T6.5 DPO 实操
+description: beta 怎么调、参考模型怎么处理、三种典型翻车怎么避——不用强化学习也能做偏好对齐。
+---
+
+# T6.5 DPO 实操
+
+上一节训了奖励模型。经典的 RLHF 下一步是 PPO——但 PPO 要同时跑四个模型（策略、参考、奖励、价值），实现复杂、超参敏感、显存吃紧。
+
+<Term id="dpo">DPO（直接偏好优化）</Term>的主意是：**既然最终目标是让模型偏好 chosen 而非 rejected，为什么不直接优化这个？** 上篇 [5.5 节](/docs/post-training/dpo-grpo)讲了它的原理。这一节讲工程：**它的唯一超参 `beta` 怎么调、参考模型怎么省、以及三种最常见的翻车。**
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 准备偏好对<br/>T6.4 的产物"] --> B["2. 确定参考模型<br/>通常就是 SFT 模型"]
+    B --> C["3. 预计算 ref logprobs<br/>省一半显存"]
+    C --> D["4. 设 beta 和学习率"]
+    D --> E["5. 训练<br/>盯 margin 和 accuracy"]
+    E --> F["6. 三项检查<br/>长度 / 通用能力 / 人工"]
+    F --> G{"过头了吗？"}
+    G -->|是| H["提高 beta 或减少步数"]
+    H --> E
+    G -->|否| I["✅ 完成对齐"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 拿到 `(prompt, chosen, rejected)` | 偏好数据集 |
+| 2 | 选定<Term id="reference-model">参考模型</Term>（冻结不动） | ref 模型 |
+| 3 | 离线算好参考模型的 logprob | 缓存文件 |
+| 4 | 定 `beta` 与学习率 | 训练配置 |
+| 5 | 训练并监控隐式奖励 margin | DPO 模型 |
+| 6 | 检查长度膨胀、通用能力、人工质量 | 评测报告 |
+
+## 🧭 方法论
+
+### DPO 在优化什么
+
+DPO 的损失长这样：
+
+$$
+\mathcal{L} = -\log \sigma\left(\beta \left[\log\frac{\pi(y_c|x)}{\pi_{\text{ref}}(y_c|x)} - \log\frac{\pi(y_j|x)}{\pi_{\text{ref}}(y_j|x)}\right]\right)
+$$
+
+括号里那两项被称为**隐式奖励**：模型相对参考模型，在 chosen 和 rejected 上各「加了多少分」。DPO 要让 chosen 的加分超过 rejected 的加分。
+
+**关键理解：DPO 优化的是「相对参考模型的变化量」，不是绝对概率。** 这意味着它天然带有 KL 约束——参考模型就是那根拴住模型的绳子。
+
+### `beta`：DPO 唯一的核心超参
+
+`beta` 控制「允许模型偏离参考模型多远」：
+
+| `beta` | 效果 | 风险 |
+| --- | --- | --- |
+| 0.01 ~ 0.05 | 约束松，学得狠 | **容易过头**：回答变怪、通用能力掉 |
+| **0.1** | **默认起点** | — |
+| 0.3 ~ 0.5 | 约束紧，变化小 | 可能学不到东西 |
+
+判断规则：
+
+- **从 0.1 起步。**
+- 训完发现**通用能力掉超 5%、或回答风格明显变怪** → 提高到 0.2~0.3。
+- 训完发现**和 SFT 模型几乎没区别** → 降到 0.05。
+
+### 三种典型翻车
+
+| 翻车 | 症状 | 原因 | 对策 |
+| --- | --- | --- | --- |
+| **长度爆炸** | 回答越来越长 | 偏好数据里 chosen 系统性更长 | 长度平衡采样；用 SimPO 之类带长度归一的变体 |
+| **两边一起降** | chosen 和 rejected 的概率**都在下降** | DPO 只管相对差距，可以靠「压低 rejected」达成 | 监控绝对 logprob；提高 beta；加一项 SFT 损失 |
+| **能力退化** | 通用基准掉了 10% 以上 | beta 太小 + 训太久 | 提高 beta；减少 epoch；掺入 SFT 数据 |
+
+**第二种最隐蔽也最重要**：DPO 的目标只约束了「chosen 比 rejected 高多少」，模型完全可以通过把两者都往下压来降低损失——结果是 chosen 的绝对概率也降了，模型反而更不愿意生成好回答。**所以监控里必须有绝对 logprob 这一项。**
+
+:::caution 这个类比在哪里不准确
+把 DPO 说成「跳过奖励模型的 RLHF」是准确的，但容易让人以为它和 PPO 完全等价——不是。
+
+主要差异：PPO 是**在线**的（每步用当前模型采样新回答，奖励模型实时打分），DPO 是**离线**的（用固定的偏好数据集）。这带来一个实际后果：**DPO 只能在偏好数据覆盖的分布上优化**。如果数据里的 chosen 都来自另一个模型，DPO 学到的是「模仿那个模型」而不是「改进自己」。
+
+这也是为什么 [T6.4](./04-reward-model.mdx) 强调候选要从待优化模型自己采样——对 DPO 而言这一点比对 PPO 更关键，因为它没有在线采样来纠正分布偏移。
+:::
+
+### 要不要先做 SFT on chosen
+
+一个常见的实践问题。答案取决于偏好数据的来源：
+
+| 情况 | 建议 |
+| --- | --- |
+| chosen 来自当前 SFT 模型的采样 | **不需要**，模型已经会生成这类回答 |
+| chosen 来自更强的模型或人工撰写 | **建议先做**一轮 SFT on chosen，否则 DPO 要同时学「新分布」和「偏好」，容易不稳 |
+
+## 💻 核心代码
+
+### DPO 损失
+
+```python
+# src/dpo/loss.py —— DPO 损失的完整实现
+import torch, torch.nn.functional as F
+
+def get_logprobs(logits, labels, loss_mask):
+    """算序列的对数概率之和。★ 只统计 loss_mask 为 1 的位置（助手回答）。"""
+    logits = logits[:, :-1]                    # 错位：用 t 预测 t+1
+    labels = labels[:, 1:]
+    loss_mask = loss_mask[:, 1:]
+    per_token = torch.gather(
+        F.log_softmax(logits, dim=-1), 2, labels.unsqueeze(2)).squeeze(2)
+    return (per_token * loss_mask).sum(-1)     # (B,)
+
+
+def dpo_loss(policy_chosen_lp, policy_rejected_lp,
+             ref_chosen_lp, ref_rejected_lp, beta=0.1, label_smoothing=0.0):
+    """返回 (loss, chosen_reward, rejected_reward)。
+       ★ 两个 reward 是「隐式奖励」，训练时必须监控它们的绝对值——
+         只看 margin 会漏掉「两边一起降」这个经典翻车。"""
+    # 隐式奖励 = beta × (策略 logprob − 参考 logprob)
+    chosen_reward   = beta * (policy_chosen_lp   - ref_chosen_lp)
+    rejected_reward = beta * (policy_rejected_lp - ref_rejected_lp)
+
+    logits = chosen_reward - rejected_reward
+    if label_smoothing > 0:      # cDPO：假设标注有一定比例是错的，防止过度自信
+        loss = -(1 - label_smoothing) * F.logsigmoid(logits) \
+               - label_smoothing * F.logsigmoid(-logits)
+    else:
+        loss = -F.logsigmoid(logits)
+
+    return loss.mean(), chosen_reward.detach(), rejected_reward.detach()
+```
+
+### 预计算参考 logprob（省一半显存）
+
+```python
+# scripts/precompute_ref.py —— 离线算好参考模型的 logprob
+@torch.no_grad()
+def precompute_ref_logprobs(ref_model, dataset, tokenizer, out_path):
+    """★ 参考模型是冻结的，它对每条数据的输出是固定的——
+       完全可以离线算一次存下来，训练时就不用把 ref 模型装进显存。
+       对 7B 模型这能省 14 GB。"""
+    ref_model.eval()
+    results = []
+    for item in dataset:
+        row = {}
+        for key in ("chosen", "rejected"):
+            ids, mask = encode(item["prompt"], item[key], tokenizer)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                logits = ref_model(input_ids=ids.cuda()).logits
+            row[f"ref_{key}_logp"] = get_logprobs(logits, ids.cuda(), mask.cuda()).item()
+        results.append(row)
+    torch.save(results, out_path)
+    print(f"已缓存 {len(results):,} 条参考 logprob → {out_path}")
+```
+
+### 训练循环
+
+```python
+# scripts/train_dpo.py —— DPO 训练
+def train_dpo(policy, dataloader, ref_cache, beta=0.1, lr=5e-7, epochs=1):
+    """★ 注意学习率：DPO 用 5e-7 ~ 1e-6，比 SFT 还小 10~20 倍。
+       原因是它直接改变输出分布，大步长极易把模型带崩。"""
+    opt = torch.optim.AdamW(policy.parameters(), lr=lr, betas=(0.9, 0.95))
+    stats = []
+
+    for epoch in range(epochs):
+        for i, batch in enumerate(dataloader):
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                # 把 chosen 和 rejected 拼成一批一起前向
+                ids = torch.cat([batch["chosen_ids"], batch["rejected_ids"]]).cuda()
+                mask = torch.cat([batch["chosen_mask"], batch["rejected_mask"]]).cuda()
+                logits = policy(input_ids=ids).logits
+                lp = get_logprobs(logits, ids, mask)
+                pc, pr = lp.chunk(2)
+
+            loss, rc, rr = dpo_loss(
+                pc, pr, batch["ref_chosen_logp"].cuda(),
+                batch["ref_rejected_logp"].cuda(), beta=beta)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(policy.parameters(), 1.0)
+            opt.step(); opt.zero_grad(set_to_none=True)
+
+            stats.append(dict(
+                loss=loss.item(),
+                margin=(rc - rr).mean().item(),        # 应该稳步上升
+                chosen_reward=rc.mean().item(),        # ★ 应该 > 0 或至少不大幅为负
+                rejected_reward=rr.mean().item(),      # 应该 < 0
+                acc=(rc > rr).float().mean().item(),   # 应该升到 0.7~0.9
+            ))
+            if i % 50 == 0:
+                s = stats[-1]
+                warn = ""
+                # ★ 关键告警：chosen 的隐式奖励持续为负 = 两边一起降
+                if s["chosen_reward"] < -0.5:
+                    warn = "🚨 chosen_reward 大幅为负——模型在压低好回答的概率！提高 beta"
+                print(f"step {i:>5} loss {s['loss']:.4f} margin {s['margin']:+.3f} "
+                      f"chosen_r {s['chosen_reward']:+.3f} acc {s['acc']:.2%} {warn}")
+    return stats
+```
+
+### 三项检查
+
+```python
+# scripts/eval_dpo.py —— DPO 后的必查项
+def check_dpo(sft_model, dpo_model, eval_prompts, general_suite):
+    """① 长度膨胀 ② 通用能力回归 ③ 人工/裁判胜率"""
+    import numpy as np
+
+    # ① 长度：DPO 最常见的副作用
+    len_sft = [len(gen(sft_model, p)) for p in eval_prompts]
+    len_dpo = [len(gen(dpo_model, p)) for p in eval_prompts]
+    ratio = np.mean(len_dpo) / np.mean(len_sft)
+    print(f"① 平均长度 {np.mean(len_sft):.0f} → {np.mean(len_dpo):.0f}"
+          f"（×{ratio:.2f}）", end="  ")
+    print("✅" if ratio < 1.3 else "🚨 长度膨胀，检查偏好数据的长度分布")
+
+    # ② 通用能力：DPO 也会造成遗忘
+    before, after = general_suite(sft_model), general_suite(dpo_model)
+    delta = (after - before) / before
+    print(f"② 通用能力 {before:.2f} → {after:.2f}（{delta:+.1%}）", end="  ")
+    print("✅" if delta > -0.05 else "🚨 退化超 5%，提高 beta 或减少训练步数")
+
+    # ③ 胜率：DPO 模型 vs SFT 模型，让裁判两两比较
+    wins = judge_pairwise(dpo_model, sft_model, eval_prompts)
+    print(f"③ DPO vs SFT 胜率 {wins:.1%}", end="  ")
+    print("✅" if wins > 0.55 else "⚠️ 提升不明显，检查偏好数据质量")
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `beta` | 偏离参考模型的约束强度 | **0.1**（起点） | 调大 → 更保守、变化小；调小 → 学得狠、易过头 | 通用能力掉太多时提高 |
+| `peak_lr` | 学习率 | **5e-7 ~ 1e-6** | 比 SFT 还小 10~20 倍 | 几乎学不动时提到 2e-6 |
+| `epochs` | 训几轮 | **1**（最多 2） | 超过 2 轮几乎总是过头 | 数据极少时可到 2 |
+| `label_smoothing` | 标注噪声容忍 | 0（干净数据）/ 0.1（AI 标注） | 调大 → 对错误标注更鲁棒 | AI 标注数据可设 0.1 |
+| 全局批 | 一步几对 | 32 ~ 128 对 | 太小 → 梯度噪声大 | — |
+| `max_len` | 截断长度 | 与 SFT 一致 | — | — |
+| 是否预计算 ref | 省显存 | **是** | 不预计算要多装一个模型 | 显存紧时必做 |
+| 参考模型 | 拴住模型的锚 | **SFT 后的模型** | 用基座当 ref 会让约束失效 | 固定 |
+
+**三档配方**：
+
+| | 快速试水 | 认真出活（本课 base） | 追求上限 |
+| --- | --- | --- | --- |
+| 偏好对 | 2000 | **2 万** | 10 万 |
+| `beta` | 0.1 | 0.1 | 0.05（数据质量高时可更激进） |
+| `peak_lr` | 1e-6 | **5e-7** | 5e-7 |
+| `epochs` | 1 | 1 | 1 |
+| 全局批 | 32 | 64 | 128 |
+| 总步数 | ~60 | ~310 | ~780 |
+| 训练方式 | LoRA | 全参 | 全参 |
+| 耗时（2026 年估算） | 20 分钟 | 1.5 小时（8×A100） | 6 小时 |
+| 期望胜率提升 | +5% | **+10%~15%** | +15%~20% |
+
+:::caution 常见坑
+- **现象**：训练日志里 margin 稳步上升、accuracy 到了 90%，但模型实际变差了。**原因**：**两边一起降**——chosen 和 rejected 的绝对 logprob 都在下降，模型只是学会了「压低 rejected」。**怎么办**：监控 `chosen_reward`（应该 > 0 或至少不大幅为负）；提高 `beta`；或者在损失里加一项 SFT 损失（对 chosen 做常规的交叉熵）。
+- **现象**：DPO 后回答长度翻倍。**原因**：偏好数据里 chosen 系统性更长（[T6.4](./04-reward-model.mdx) 的长度偏差传导过来了）。**怎么办**：造数据时做长度平衡；或者改用 SimPO 等带长度归一化的变体。
+- **现象**：学习率照搬 SFT 的 1e-5，训了几十步模型就说胡话。**原因**：DPO 直接改变输出分布，对学习率极其敏感。**怎么办**：**用 5e-7 ~ 1e-6**——这是 DPO 与 SFT 最大的参数差异。
+- **现象**：DPO 之后通用基准掉了 15%。**原因**：`beta` 太小 + 训太久。**怎么办**：提高 `beta` 到 0.2~0.3；只训 1 个 epoch；也可以掺入一部分 SFT 数据混合训练。
+- **现象**：显存不够，装不下策略模型 + 参考模型。**原因**：DPO 名义上要两个模型。**怎么办**：**预计算参考 logprob**（示例代码）——参考模型是冻结的，它的输出完全可以离线算好。7B 模型能省 14 GB。
+- **现象**：用 LoRA 做 DPO，参考模型该用哪个？**原因**：LoRA 场景下参考模型可以「免费」得到。**怎么办**：把适配器临时禁用（`with model.disable_adapter():`）得到的就是参考模型的输出——**一份权重同时充当策略和参考**，这是 LoRA + DPO 的一个漂亮组合。
+- **现象**：chosen 来自 GPT 级模型，DPO 后效果反而差。**原因**：分布偏移——模型自己生成不出那样的回答，DPO 只能拼命提高一个它本来就很难产出的序列的概率。**怎么办**：先做一轮 SFT on chosen，或者改用自采样的候选。
+:::
+
+<DeepDive title="DPO 的推导、隐式奖励的含义，以及后续变体">
+
+**从 RLHF 目标到 DPO。** RLHF 的优化目标是：
+
+$$
+\max_\pi \mathbb{E}_{y \sim \pi}[r(x,y)] - \beta\, \mathbb{D}_{\text{KL}}\big[\pi(y|x) \,\|\, \pi_{\text{ref}}(y|x)\big]
+$$
+
+这个带 KL 约束的最大化问题有**闭式最优解**：
+
+$$
+\pi^*(y|x) = \frac{1}{Z(x)} \pi_{\text{ref}}(y|x) \exp\left(\frac{1}{\beta} r(x,y)\right)
+$$
+
+把它反解出奖励：
+
+$$
+r(x,y) = \beta \log \frac{\pi^*(y|x)}{\pi_{\text{ref}}(y|x)} + \beta \log Z(x)
+$$
+
+关键在于：把这个表达式代进 Bradley-Terry 的偏好似然（[T6.4](./04-reward-model.mdx)）时，**配分函数 $Z(x)$ 在相减时消掉了**：
+
+$$
+P(y_c \succ y_j) = \sigma\left(\beta \log\frac{\pi(y_c|x)}{\pi_{\text{ref}}(y_c|x)} - \beta\log\frac{\pi(y_j|x)}{\pi_{\text{ref}}(y_j|x)}\right)
+$$
+
+于是可以直接对 $\pi$ 做最大似然——不需要显式的奖励模型，也不需要强化学习。这就是 DPO 的全部魔法。
+
+**「隐式奖励」的含义。** 代码里的 `chosen_reward = beta * (policy_lp - ref_lp)` 正是上面反解出的 $r$（差一个常数）。所以：
+
+- $r_c > 0$：模型比参考模型更愿意生成这条 chosen。**这是我们想要的。**
+- $r_c < 0$：模型**比参考模型更不愿意**生成 chosen——即使 margin 是正的，这也是失败。
+
+**这就是「两边一起降」为什么危险**：损失只看 $r_c - r_j$，它可以在 $r_c = -2, r_j = -5$ 时很小，但此时模型在两条回答上都比 SFT 模型更不愿意生成。实际表现就是回答质量下降。
+
+**为什么 DPO 的学习率这么小。** DPO 的梯度里含有 $\log \pi$ 的项，它对概率的变化极其敏感（概率接近 0 时 $\log$ 的梯度爆炸）。加上它直接优化的是输出分布本身而不是「拟合某个目标序列」，大步长很容易把分布推到病态区域。经验上 5e-7 是安全起点。
+
+**主要变体一览（2023-2025 年）：**
+
+| 变体 | 改动 | 解决什么问题 |
+| --- | --- | --- |
+| **IPO** | 换成有界的平方损失 | DPO 在数据可分时会无限推大 margin（过拟合） |
+| **KTO** | 只需要「好/坏」单点标注，不需要成对 | 成对标注贵 |
+| **SimPO** | 去掉参考模型，用长度归一化的平均 logprob | 省显存 + 天然抑制长度偏差 |
+| **ORPO** | 把 SFT 和偏好优化合成一步 | 简化流程 |
+| **cDPO** | 加 label smoothing | 标注有噪声时更鲁棒 |
+
+**该用哪个？** 2026 年的实用建议：
+
+- **默认 DPO**，生态最成熟、坑最少。
+- **长度膨胀严重** → 试 SimPO。
+- **只有单点标注（点赞/点踩）** → KTO。
+- **标注来自 AI，噪声较大** → cDPO（`label_smoothing=0.1`）。
+
+**DPO vs PPO 的诚实比较。** 2024 年之后有多项对照研究，结论大致是：
+
+- **数据充足、标注质量高时**，PPO 的上限略高（因为在线采样能持续纠正分布）。
+- **工程成本上 DPO 低一个数量级**（不用同时跑四个模型，超参只有一个）。
+- **绝大多数团队应该先用 DPO**，只有当 DPO 的提升明显不够、且有充足工程资源时才上 PPO。
+
+本课选 DPO 正是这个理由。想了解 PPO 的细节，见上篇 [5.4 节](/docs/post-training/ppo)。
+
+</DeepDive>
+
+:::tip 本节要点
+- DPO 的学习率是 **5e-7 ~ 1e-6**，比 SFT 小 10~20 倍——这是最容易照搬错的参数。
+- `beta` 从 **0.1** 起步：通用能力掉超 5% 就提到 0.2~0.3，几乎没变化就降到 0.05。
+- **必须监控 `chosen_reward` 的绝对值**：margin 上升但 chosen_reward 大幅为负 = 模型在压低好回答的概率，这是 DPO 最隐蔽的翻车。
+- 参考模型的 logprob **离线预计算**能省一半显存；LoRA 场景下临时禁用适配器就是参考模型，一份权重两用。
+:::
+
+<Quiz questions={[
+  {
+    q: 'DPO 训练日志显示 margin 从 0 稳步升到 3.0、accuracy 达到 92%，但 `chosen_reward` 是 −1.8。这说明什么？',
+    options: [
+      '训练非常成功，可以停止了',
+      '典型的「两边一起降」：模型把 chosen 和 rejected 的概率都压低了，只是 rejected 压得更狠——实际上模型比 SFT 更不愿意生成好回答',
+      'beta 设置得太大',
+      '参考模型加载错了',
+    ],
+    answer: 1,
+    explanation: 'chosen_reward = beta × (policy_logp − ref_logp)，负值意味着模型比参考模型更不愿意生成这条 chosen。DPO 的损失只约束两者之差，模型完全可以靠「压低 rejected 更多」来降低损失。结果是 margin 好看但实际质量下降。对策是提高 beta、或在损失里加一项对 chosen 的 SFT 损失。',
+  },
+  {
+    q: '为什么 DPO 的学习率要用 5e-7，比 SFT 的 1e-5 小 20 倍？',
+    options: [
+      '因为 DPO 的数据量更小',
+      '因为 DPO 直接优化输出分布本身（梯度含 log π 项，对概率变化极敏感），大步长很容易把分布推到病态区域',
+      '因为 DPO 只训 1 个 epoch',
+      '因为 DPO 有参考模型约束，学习率必须配合',
+    ],
+    answer: 1,
+    explanation: 'SFT 是在拟合给定的目标序列，梯度相对温和；DPO 优化的是「相对参考模型的概率比」，梯度里的 log π 在概率接近 0 时会爆炸，且它改变的是整个输出分布的形状。经验上 5e-7 是安全起点，照搬 SFT 的学习率通常几十步内就让模型说胡话。',
+  },
+  {
+    q: '用 LoRA 做 DPO 时，参考模型该怎么处理最省显存？',
+    options: [
+      '再加载一份完整的 SFT 模型作为参考',
+      '临时禁用适配器（`with model.disable_adapter():`）——底座本身就是参考模型，一份权重同时充当策略和参考',
+      '用基座模型（预训练后未 SFT 的）当参考',
+      '不需要参考模型',
+    ],
+    answer: 1,
+    explanation: 'LoRA 场景下策略模型 = 冻结底座 + 适配器，把适配器关掉得到的正是参考模型（SFT 模型）。这样一份权重两用，完全不需要额外显存。用基座当参考是错的——参考模型必须是 DPO 训练的起点即 SFT 模型，否则约束的对象不对。DPO 的定义里参考模型是必需的（SimPO 等变体才去掉它）。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Direct Preference Optimization (Rafailov et al., 2023)](https://arxiv.org/abs/2305.18290)——DPO 原始论文与闭式解推导。
+- [SimPO (Meng et al., 2024)](https://arxiv.org/abs/2405.14734)——去掉参考模型并做长度归一化的变体。
+- [Is DPO Superior to PPO? (Xu et al., 2024)](https://arxiv.org/abs/2404.10719)——两者的系统对照实验。
+- 上篇 [5.4 PPO](/docs/post-training/ppo)、[5.5 DPO 与 GRPO](/docs/post-training/dpo-grpo)——原理背景。
+- 下一节 [T6.6 GRPO / RLVR](./06-grpo.mdx)：用能自动判对错的任务训推理能力。

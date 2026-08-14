@@ -1,0 +1,383 @@
+---
+sidebar_position: 2
+title: T5.2 长上下文扩展
+description: RoPE 缩放的四种做法、分阶段扩窗的数据与参数、大海捞针怎么测——把 2k 撑到 32k。
+---
+
+# T5.2 长上下文扩展
+
+本课的 base 档预训练用的是 2048 的序列长度（[T2.3](../02-model/03-sizing.mdx)）。但真实使用场景动辄要读一整份文档、一段长对话——**上下文窗口必须撑大**。
+
+一个关键事实：**长上下文能力不是预训练时一步到位的**，而是在预训练之后用少量数据专门扩出来的。原因在 [T2.3](../02-model/03-sizing.mdx) 算过：序列长 32k 时，注意力占了 88% 的算力——从头就用长序列训，绝大部分钱花在注意力上而不是学知识。
+
+这一节讲怎么用**不到 1% 的预训练算力**，把窗口撑大 16 倍。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 测当前外推极限<br/>超过训练长度会崩到什么程度"] --> B["2. 选缩放方法<br/>PI / NTK / YaRN"]
+    B --> C["3. 改 rope_theta 或 scaling<br/>配置层面的一行改动"]
+    C --> D["4. 准备长文本数据<br/>关键：真的够长"]
+    D --> E["5. 分阶段续训<br/>2k → 8k → 32k"]
+    E --> F["6. 大海捞针评测<br/>各深度各长度"]
+    F --> G{"长文本好了，<br/>短文本退化了吗？"}
+    G -->|退化| H["掺短文本回放"]
+    H --> E
+    G -->|没退化| I["✅ 完成扩窗"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 测基线：直接外推会崩成什么样 | 困惑度-长度曲线 |
+| 2 | 按目标倍数选缩放方案 | 方法决定 |
+| 3 | 改 RoPE 配置 | 新的模型配置 |
+| 4 | 收集真正长的文本（这是最难的一步） | 长文本语料 |
+| 5 | 分几个阶段逐步扩大训练长度 | 扩窗后的模型 |
+| 6 | 大海捞针 + 长文本困惑度 + 短文本回归 | 评测报告 |
+
+## 🧭 方法论
+
+### 为什么直接外推会崩
+
+<Term id="rope">RoPE</Term> 把位置编成旋转角度（[T2.2](../02-model/02-modern-parts.mdx)）。训练时模型只见过 0~2047 这个范围的角度；推理时给它位置 8000，对应的角度是它**从未见过的**，注意力分数就变得毫无意义。
+
+表现是：超过训练长度不远，困惑度就急剧上升，模型开始胡言乱语。
+
+### <Term id="rope-scaling">RoPE 缩放</Term>的四种做法
+
+| 方法 | 做法 | 需要续训吗 | 效果 |
+| --- | --- | --- | --- |
+| **直接外推** | 什么都不改 | 不需要 | 超过训练长度就崩 |
+| **位置插值（PI）** | 把位置索引整体除以缩放倍数 | 需要（少量） | 长文本可用，但**短文本会退化** |
+| **NTK-aware** | 改 `rope_theta`（提高基频） | 少量或不需要 | 短文本几乎不退化 |
+| **<Term id="yarn">YaRN</Term>** | 分频段处理：高频不动、低频拉伸 | 少量（约 1 亿 token） | **2026 年的主流选择** |
+
+判断规则：
+
+- **扩 2 倍以内**：直接调 `rope_theta`（NTK-aware），可能都不用续训。
+- **扩 4~16 倍**：**用 YaRN**，配少量长文本续训。
+- **扩 32 倍以上**：YaRN + 更多续训数据 + 可能需要架构改动（如注意力稀疏化）。
+
+### 最难的一步：长文本从哪来
+
+这是长上下文扩展的真正瓶颈。**你的语料里真正超过 32k token 的文档可能不到 1%。**
+
+四个来源：
+
+| 来源 | 优点 | 注意 |
+| --- | --- | --- |
+| 书籍、长篇报告 | 天然长、语义连贯 | 数量有限 |
+| 代码仓库（整个文件或多文件拼接） | 量大、结构性强 | 拼接要按依赖关系，别随机拼 |
+| 长对话、长文档问答 | 贴近实际使用 | 通常要自己构造 |
+| 短文档拼接 | 无限量 | **语义不连贯，效果差**——只能作为补充 |
+
+关键原则：**宁可少而真长，不要多而假长。** 把 20 篇不相干的短文拼成 32k，模型学到的是「前面的内容和后面无关」——这恰恰是长上下文能力的反面。
+
+### 分阶段扩窗
+
+一步从 2k 跳到 32k 效果不如分几步走：
+
+```
+阶段 1: 2k  →  8k     训 0.3 亿 token
+阶段 2: 8k  →  32k    训 0.7 亿 token
+```
+
+每个阶段都重新设定 RoPE 缩放参数并续训。分阶段的好处是每一步的分布变化更小，模型适应得更稳。
+
+**总算力代价：约 1 亿 token，不到 30B 预训练预算的 0.4%。**
+
+## 💻 核心代码
+
+### 四种缩放方法的实现
+
+```python
+# src/rope_scaling.py —— RoPE 缩放的四种做法
+import math, torch
+
+def build_inv_freq(head_dim: int, theta: float = 10000.0):
+    """基础版本：第 i 对的旋转频率"""
+    return 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
+
+
+def ntk_aware(head_dim: int, theta: float, scale: float):
+    """NTK-aware：把 base 按缩放倍数放大。
+       一行改动，短文本几乎不退化——扩 2 倍以内的首选。"""
+    new_theta = theta * (scale ** (head_dim / (head_dim - 2)))
+    return build_inv_freq(head_dim, new_theta)
+
+
+def position_interpolation(head_dim: int, theta: float, scale: float):
+    """PI：把所有频率整体除以 scale，等价于把位置索引压缩。
+       ★ 缺点：高频段也被压了，短距离的位置分辨率下降 → 短文本退化。"""
+    return build_inv_freq(head_dim, theta) / scale
+
+
+def yarn(head_dim: int, theta: float, scale: float,
+         orig_max_pos: int = 2048, alpha: float = 1.0, beta: float = 32.0):
+    """YaRN：分频段处理——这是它优于 PI 的关键。
+       高频（转得快、管局部）不动；低频（转得慢、管长程）按 scale 拉伸；
+       中间平滑过渡。"""
+    inv_freq = build_inv_freq(head_dim, theta)
+    # 每个频率对应的「波长」：转一圈需要多少个位置
+    wavelen = 2 * math.pi / inv_freq
+
+    # 波长 < orig_max/beta 的算高频（一个训练窗口里转过很多圈，模型见过完整周期）
+    # 波长 > orig_max/alpha 的算低频（一个训练窗口里还没转完一圈）
+    low  = orig_max_pos / beta
+    high = orig_max_pos / alpha
+
+    # 插值因子：0 = 完全不缩放（高频），1 = 完全按 scale 缩放（低频）
+    ramp = ((wavelen - low) / (high - low)).clamp(0.0, 1.0)
+
+    inv_freq_scaled = inv_freq / scale
+    return inv_freq * (1 - ramp) + inv_freq_scaled * ramp
+
+
+def apply_scaling(model, method: str, scale: float, orig_max_pos: int = 2048):
+    """把缩放后的频率写回模型的每个 RoPE 模块"""
+    head_dim = model.config.hidden_size // model.config.num_attention_heads
+    theta = getattr(model.config, "rope_theta", 10000.0)
+
+    fn = {"ntk": ntk_aware, "pi": position_interpolation, "yarn": yarn}[method]
+    kwargs = {"orig_max_pos": orig_max_pos} if method == "yarn" else {}
+    new_inv_freq = fn(head_dim, theta, scale, **kwargs)
+
+    for module in model.modules():
+        if hasattr(module, "inv_freq"):
+            module.inv_freq.data = new_inv_freq.to(module.inv_freq.device)
+    model.config.max_position_embeddings = int(orig_max_pos * scale)
+    print(f"已应用 {method} 缩放 ×{scale}，新窗口 {model.config.max_position_embeddings}")
+    return model
+```
+
+### 长文本数据准备
+
+```python
+# scripts/prepare_long.py —— 长文本语料构造
+import json
+
+def collect_long_docs(paths, tokenizer, min_tokens=16384):
+    """① 首选：天然长的文档。统计一下你到底有多少。"""
+    kept, total = 0, 0
+    for p in paths:
+        for line in open(p, encoding="utf-8"):
+            d = json.loads(line); total += 1
+            n = len(tokenizer.encode(d["text"]).ids)
+            if n >= min_tokens:
+                d["meta"]["n_tokens"] = n
+                yield d; kept += 1
+    print(f"天然长文档：{kept:,}/{total:,}（{kept/total:.2%}）")
+
+
+def concat_by_repo(files_by_repo: dict, tokenizer, target=32768):
+    """② 代码：按仓库拼接，保持依赖关系——比随机拼接有意义得多。
+       先放被依赖的（如 utils.py），再放依赖它的。"""
+    for repo, files in files_by_repo.items():
+        files = sorted(files, key=lambda f: (f["import_depth"], f["path"]))
+        buf, n = [], 0
+        for f in files:
+            t = len(tokenizer.encode(f["content"]).ids)
+            if n + t > target and buf:
+                yield {"text": "\n\n".join(b["content"] for b in buf),
+                       "source": "code_long", "meta": {"repo": repo}}
+                buf, n = [], 0
+            buf.append(f); n += t
+        if n >= target // 2:
+            yield {"text": "\n\n".join(b["content"] for b in buf),
+                   "source": "code_long", "meta": {"repo": repo}}
+```
+
+### 大海捞针评测
+
+```python
+# scripts/needle_test.py —— 大海捞针：长上下文能力的标准测法
+def needle_in_haystack(model, tokenizer, filler_text: str,
+                       lengths=(2048, 4096, 8192, 16384, 32768),
+                       depths=(0.0, 0.25, 0.5, 0.75, 1.0)):
+    """在不同长度的无关文本里藏一句话，看模型能否找回来。
+       ★ 关键是同时扫「长度」和「深度」两个维度——
+         很多模型只在开头和结尾能找到，中间部分完全失效（lost-in-the-middle）。"""
+    needle = "小明最喜欢的数字是 73942。"
+    question = "\n\n问题：小明最喜欢的数字是多少？答案："
+
+    results = {}
+    for L in lengths:
+        for d in depths:
+            filler_ids = tokenizer.encode(filler_text).ids
+            n_filler = L - len(tokenizer.encode(needle + question).ids)
+            if n_filler <= 0: continue
+            ids = (filler_ids * (n_filler // len(filler_ids) + 1))[:n_filler]
+
+            pos = int(len(ids) * d)                      # 把针插在指定深度
+            needle_ids = tokenizer.encode(needle).ids
+            full = ids[:pos] + needle_ids + ids[pos:] + tokenizer.encode(question).ids
+
+            out = model.generate(torch.tensor([full]).cuda(), max_new_tokens=16)
+            answer = tokenizer.decode(out[0, len(full):].tolist())
+            results[(L, d)] = "73942" in answer
+
+    print(f"{'长度':>8} " + " ".join(f"{d:>6.0%}" for d in depths))
+    for L in lengths:
+        row = " ".join("  ✅  " if results.get((L, d)) else "  ❌  " for d in depths)
+        print(f"{L:>8} {row}")
+    return results
+
+
+def perplexity_by_length(model, tokenizer, long_texts, lengths):
+    """更定量的指标：困惑度随长度的变化。
+       健康的长上下文模型，ppl 应该随长度**缓慢下降**（上下文越多越好猜）；
+       如果 ppl 在某个长度后急剧上升，那就是外推失败的位置。"""
+    import torch
+    for L in lengths:
+        losses = []
+        for text in long_texts:
+            ids = tokenizer.encode(text).ids[:L]
+            if len(ids) < L: continue
+            x = torch.tensor([ids]).cuda()
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                _, loss = model(x[:, :-1], targets=x[:, 1:])
+            losses.append(loss.item())
+        if losses:
+            ppl = math.exp(sum(losses) / len(losses))
+            print(f"长度 {L:>6}: ppl {ppl:.2f}")
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `rope_theta` | RoPE 基频 | 2k 训练用 10000；32k 用 `1e6` 量级 | 调大 → 低频转得更慢，能表示更长距离 | **扩窗的核心旋钮** |
+| `scaling_factor` | 缩放倍数 | 目标长度 / 原长度（如 16） | 调大 → 窗口更大但每个位置的分辨率下降 | 由目标窗口决定 |
+| YaRN `alpha` | 低频段边界 | 1 | — | 一般用默认 |
+| YaRN `beta` | 高频段边界 | 32 | 调大 → 更多频段被视为高频（不缩放） | 一般用默认 |
+| 续训数据量 | 扩窗要训多少 | **约 1 亿 token** | 太少 → 适应不充分；太多 → 浪费（收益饱和） | 扩得越多可适当增加 |
+| 长短文本配比 | 长文本 : 短文本 | **3 : 1** | 全用长文本 → 短文本能力退化 | 短文本回归测试变差时提高短文占比 |
+| 阶段数 | 分几步扩 | 2（2k→8k→32k） | 一步到位效果略差 | 扩 32 倍以上可分 3 步 |
+| 训练时的 `micro_batch` | 长序列下的批 | 1~2（激活值随长度线性涨） | — | 长序列必须调小，配合梯度累积 |
+
+**三档配方**：
+
+| | nano（512 → 4k） | base（2k → 32k） | scale（8k → 128k） |
+| --- | --- | --- | --- |
+| 缩放方法 | NTK（`theta` 10000 → 5e4） | **YaRN**（scale=16，`theta` → 1e6） | YaRN + 分 3 阶段 |
+| 阶段划分 | 一步到位 | 2k→8k→32k | 8k→32k→128k |
+| 续训 token | 500 万 | 1 亿 | 10 亿 |
+| 长短配比 | 3 : 1 | 3 : 1 | 4 : 1 |
+| `micro_batch_size` | 4 → 1 | 8 → 1 | 4 → 1（配 SP，见 [T4.2](../04-scaling/02-3d-parallel.mdx)） |
+| 显存需求变化 | ×2 | ×4（激活值主导） | ×8，需要序列并行 |
+| 耗时（8×A100，2026 年估算） | 10 分钟 | 6~10 小时 | 数天 |
+
+:::caution 常见坑
+- **现象**：扩窗后长文本好了，但短文本（2k 以内）能力明显退化。**原因**：用了 PI（位置插值），高频段也被压缩，短距离分辨率下降；或者续训数据里全是长文本。**怎么办**：改用 YaRN（高频段不缩放）；续训数据掺 25% 的短文本。
+- **现象**：大海捞针在开头和结尾能找到，中间全错。**原因**：这是著名的 "lost in the middle" 现象，说明模型对中间位置的注意力不足。**怎么办**：续训数据里的关键信息要分布在各个位置（构造问答数据时刻意把答案放在不同深度）；这也是**必须扫「深度」维度而不只是「长度」维度**的原因。
+- **现象**：把短文档随机拼接成 32k 来训，效果很差。**原因**：拼接出来的「长文本」内部没有长程依赖，模型学到的是「远处的内容与当前无关」。**怎么办**：优先用天然长文档；代码按仓库依赖顺序拼接；随机拼接只能作为少量补充。
+- **现象**：扩窗训练时 OOM。**原因**：激活值随序列长度线性增长（注意力矩阵在 Flash 下是线性的，但其它激活仍然线性涨）。**怎么办**：`micro_batch_size` 降到 1，用梯度累积补；开激活重计算（[T3.5](../03-pretrain-loop/05-memory-speed.mdx)）；超长时上序列并行。
+- **现象**：改了 `rope_theta` 但忘了改推理时的配置。**原因**：训练和推理的 RoPE 参数必须完全一致。**怎么办**：把缩放配置写进 `config.json` 随模型一起保存；[T8.1](../08-ship/01-export.mdx) 导出时要核对。
+- **现象**：评测显示 32k 可用，实际使用时超过 16k 就变差。**原因**：大海捞针太简单了——它只需要「找到一句话」，不需要理解全文。**怎么办**：补充更难的长上下文评测（多跳问答、全文摘要、长代码理解）。**大海捞针是必要条件不是充分条件。**
+:::
+
+<DeepDive title="YaRN 的分频段原理，以及注意力熵的问题">
+
+**为什么高频和低频要区别对待。** RoPE 的第 $i$ 对频率是 $\theta_i = \text{base}^{-2i/d}$，对应的波长（转一圈需要的位置数）是 $\lambda_i = 2\pi/\theta_i$。
+
+- **高频对**（$i$ 小，$\lambda$ 小）：在 2048 的训练窗口内转过很多圈，模型见过完整的周期。这些对负责编码**局部**位置关系。
+- **低频对**（$i$ 大，$\lambda$ 大）：在训练窗口内还没转完一圈，模型只见过角度的一部分。这些对负责编码**长程**位置关系。
+
+PI 把所有频率统一除以 $s$，等价于把位置索引压缩 $s$ 倍。问题是：高频对本来工作得好好的，被压缩后局部分辨率下降——两个相邻 token 的角度差变成原来的 $1/s$，模型分不清了。**这就是 PI 导致短文本退化的原因。**
+
+YaRN 的做法是按波长分三段：
+
+$$
+r_i = \text{clamp}\left(\frac{\lambda_i - L/\beta}{L/\alpha - L/\beta},\ 0,\ 1\right), \qquad
+\theta_i' = (1-r_i)\theta_i + r_i \frac{\theta_i}{s}
+$$
+
+其中 $L$ 是原训练长度。$\lambda_i < L/\beta$（转过至少 $\beta$ 圈）的算高频，$r_i=0$，完全不缩放；$\lambda_i > L/\alpha$（不到 $\alpha$ 圈）的算低频，$r_i=1$，完全缩放；中间平滑过渡。
+
+$\beta = 32$ 的含义就是：**在训练窗口内转过 32 圈以上的频率，模型已经充分见过，不用动它。**
+
+**YaRN 的第二个组件：注意力温度。** 上下文变长后，注意力要在更多 token 之间分配概率，softmax 的输出会变得更平（熵增加），削弱模型「聚焦」的能力。YaRN 建议给注意力 logits 乘一个略大于 1 的温度系数：
+
+$$
+t = 0.1 \ln(s) + 1
+$$
+
+$s = 16$ 时 $t \approx 1.28$。这个小修正在长上下文下有可测量的改善。**实现时不要漏掉这一项**——很多简化实现只做了频率缩放。
+
+**为什么改 `rope_theta` 也有效（NTK-aware）。** 把 base 从 $10^4$ 提到 $10^6$，所有频率都变小（转得更慢），低频对的波长大幅增加，能覆盖更长的距离。而高频对因为 $\text{base}^{-2i/d}$ 里 $i$ 小，受影响相对小——**所以它天然有一点「分频段」的效果**，这就是 NTK-aware 优于 PI 的原因。
+
+不过它是「隐式」的分段，不如 YaRN 可控。经验上：扩 2 倍以内改 base 就够，扩 8 倍以上 YaRN 明显更好。
+
+**长上下文训练的显存账。** 序列从 2048 到 32768（16 倍）：
+
+| 项目 | 变化 |
+| --- | --- |
+| 权重、梯度、优化器 | **不变** |
+| 激活值（非注意力部分） | ×16（线性） |
+| 注意力矩阵（有 Flash） | ×16（线性，因为 Flash 是 $O(T)$） |
+| 注意力矩阵（无 Flash） | ×256（平方）❌ |
+
+所以：**长上下文训练里 FlashAttention 不是优化而是前提**（[T3.5](../03-pretrain-loop/05-memory-speed.mdx)）。即便如此，激活值还是涨 16 倍，`micro_batch_size` 必须相应降到 1，靠梯度累积维持全局批。
+
+**评测的诚实提醒。** 大海捞针（needle-in-a-haystack）能证明模型「能定位到远处的一句话」，但不能证明它「理解了全文」。2024 年之后的社区共识是：单靠大海捞针会高估长上下文能力。更严格的评测包括：
+
+- **多针**：藏多句话，要求全部找回并综合。
+- **多跳**：答案需要串联文中相隔很远的两处信息。
+- **长文摘要 / 代码理解**：需要真正处理全文而不是定位。
+
+本课的评测代码给了大海捞针 + 困惑度两项作为基础，实际项目里建议再补一项贴近你业务的长文任务。
+
+</DeepDive>
+
+:::tip 本节要点
+- 长上下文能力是**预训练之后单独扩出来的**，成本约 1 亿 token（不到预训练预算的 0.4%）——因为 32k 序列下注意力占 88% 算力，从头长训极不划算。
+- 扩 2 倍以内改 `rope_theta` 即可；**扩 4~16 倍用 YaRN**（高频不缩放所以短文本不退化），别用 PI。
+- 最难的一步是**找到真正长的文本**：宁可少而真长，也不要把短文随机拼成假长文——后者教给模型的恰恰是「远处内容与当前无关」。
+- 大海捞针必须**同时扫长度和深度两个维度**（防 lost-in-the-middle），而且它只是必要条件，要补多跳/摘要类的更难评测。
+:::
+
+<Quiz questions={[
+  {
+    q: '把 2k 窗口扩到 32k，用位置插值（PI）之后长文本能用了，但 2k 以内的短文本能力明显退化。原因是？',
+    options: [
+      '续训数据量不够',
+      'PI 把所有频率统一除以缩放倍数，高频段（负责局部位置分辨率）也被压缩了，导致相邻 token 的角度差变成原来的 1/16，模型分不清近距离位置',
+      'rope_theta 设置错误',
+      '短文本在续训数据里占比太低',
+    ],
+    answer: 1,
+    explanation: 'PI 的问题在于「一刀切」：高频对本来在训练窗口内已经转过很多圈、工作正常，被压缩 16 倍后局部分辨率大幅下降。YaRN 正是为解决这一点设计的——按波长分段，高频完全不缩放、低频才缩放。续训数据配比是次要因素，即使掺了短文本，PI 的结构性问题依然存在。',
+  },
+  {
+    q: '大海捞针评测显示：32k 长度下，把针放在开头和结尾都能找到，放在中间 50% 位置全部失败。这说明？',
+    options: [
+      '评测代码有 bug',
+      '典型的 lost-in-the-middle 现象——模型对中间位置的注意力不足；这也说明为什么评测必须同时扫「深度」维度而不只是「长度」',
+      '模型的上下文窗口实际只有 16k',
+      'RoPE 缩放没有生效',
+    ],
+    answer: 1,
+    explanation: 'lost-in-the-middle 是长上下文模型的常见失效模式：注意力倾向于集中在序列的开头（有强锚点）和结尾（距离近）。只测「不同长度、固定深度」会完全漏掉这个问题。缓解办法是在续训数据里刻意把关键信息分布到各个深度。窗口大小和 RoPE 配置都不会造成这种「两头行中间不行」的模式。',
+  },
+  {
+    q: '为什么长上下文能力要在预训练之后单独扩，而不是从一开始就用 32k 序列训练？',
+    options: [
+      '因为长序列训练不稳定',
+      '因为注意力算力与序列长度成正比：32k 序列下注意力占约 88% 的总算力，从头长训意味着绝大部分预算花在注意力上而不是学知识；而扩窗只需要约 1 亿 token（预算的 0.4%）',
+      '因为长文本数据不够',
+      '因为 RoPE 不支持长序列',
+    ],
+    answer: 1,
+    explanation: '注意力开销与参数开销之比约为 2s/(10.3d + 2s)，s=32768、d=896 时高达 88%。这意味着从头用 32k 训练，绝大部分算力用于计算注意力矩阵而非通过参数学习知识——极不划算。正确策略是先用短序列高效地学知识，再用极少量算力扩窗。长文本数据稀缺确实是个实际困难，但不是根本原因。',
+  },
+]} />
+
+## 延伸阅读
+
+- [YaRN: Efficient Context Window Extension (Peng et al., 2023)](https://arxiv.org/abs/2309.00071)——分频段缩放与注意力温度的完整方案。
+- [Extending Context Window via Position Interpolation (Chen et al., 2023)](https://arxiv.org/abs/2306.15595)——PI 方法的原始论文。
+- [Lost in the Middle (Liu et al., 2023)](https://arxiv.org/abs/2307.03172)——中间位置信息被忽略的系统研究。
+- 上篇 [8.2 长上下文](/docs/frontier/long-context)——原理背景与更多方案。
+- 本章小结与自测：[T5 小结](./99-summary.mdx)。
+- 下一节 [T6.1 SFT 数据](../06-posttrain/01-sft-data.mdx)：基座训好了，该教它好好说话。

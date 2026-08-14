@@ -1,0 +1,354 @@
+---
+sidebar_position: 2
+title: T3.2 训练主循环
+description: 一步训练里到底发生了什么——取批、前向、反向、累积、裁剪、更新、记录，外加一套三级冒烟流程。
+---
+
+# T3.2 训练主循环
+
+数据能取了（T3.1），模型能跑了（T2）。这一节把它们接起来，写出**那个会跑几十个小时的 `while` 循环**。
+
+主循环本身只有二十来行，但每一行都有讲究：`zero_grad` 该放哪、梯度累积时 loss 要不要除、裁剪在哪一步、什么时候同步。顺序错一处，训练不会报错，只会**悄悄变慢或者悄悄训坏**——这类 bug 最难发现。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["取一个 micro-batch"] --> B["前向：算 loss"]
+    B --> C["loss / grad_accum<br/>反向：累积梯度"]
+    C --> D{"累够 grad_accum 个了？"}
+    D -->|否| A
+    D -->|是| E["梯度裁剪<br/>clip_grad_norm_"]
+    E --> F["optimizer.step()"]
+    F --> G["scheduler 更新 lr"]
+    G --> H["zero_grad(set_to_none=True)"]
+    H --> I["记录指标"]
+    I --> J{"到 eval / save 间隔？"}
+    J -->|是| K["跑留出集 / 存 checkpoint"]
+    J -->|否| A
+    K --> A
+```
+
+| 步骤 | 干什么 | 关键点 |
+| --- | --- | --- |
+| 取批 | 从 `MixtureLoader` 拿 `(B, T)` | 与下一次前向重叠（`non_blocking`） |
+| 前向 | 算 logits 和 loss | 在 `autocast` 里跑（T3.5） |
+| 反向 | 累积梯度 | **loss 要先除以 `grad_accum`** |
+| 裁剪 | 限制梯度范数 | 必须在 `step` 之前、累积完之后 |
+| 更新 | 应用一步参数更新 | 一个「优化步」，不是一个「微批」 |
+| 调度 | 更新学习率 | 按优化步计数，不是微批 |
+| 清零 | `set_to_none=True` | 比置零快，也省显存 |
+| 记录 | loss / lr / grad_norm / tokens_per_s | 见 [T4.4](../04-scaling/04-monitoring.mdx) |
+
+## 🧭 方法论
+
+### 三级冒烟：别直接开大火
+
+正式训练前必须按顺序过三关，每一关失败都指向不同的问题：
+
+| 关 | 做什么 | 预期结果 | 失败说明 |
+| --- | --- | --- | --- |
+| **① 过拟合单批** | 固定 1 个 batch 训 300 步 | loss 降到 0.1 以下 | 模型或训练代码有 bug（[T2.1](../02-model/01-minimal-gpt.mdx)） |
+| **② 跑 200 步真数据** | 正常配置跑 200 步 | loss 从 `ln(V)` 降到 7~8 | 学习率、数据格式有问题 |
+| **③ 跑 2000 步测吞吐** | 正常跑，记录 `tokens/s` 和 MFU | MFU ≥ 0.25 | 有性能瓶颈（[T3.5](./05-memory-speed.mdx)、[T4.4](../04-scaling/04-monitoring.mdx)） |
+
+**三关全过再开正式训练。** 每一关的成本都是分钟级，而正式训练跑坏一次是几十小时。
+
+### 梯度累积：用时间换显存
+
+<Term id="gradient-accumulation">梯度累积</Term>的道理很简单：显存装不下 64 的批，就分 8 次算 8 的批，梯度攒起来再更新一次——数学上等价于一次 64 的批。
+
+关键是三个数的关系：
+
+```
+全局批 token 数 = micro_batch × grad_accum × 卡数 × block_size
+```
+
+本课 base 档：`8 × 8 × 8 × 2048 = 1,048,576`，即每步 1M token。
+
+**必须记住的一条：loss 要除以 `grad_accum`。** 因为 PyTorch 的 `backward()` 是累加梯度，8 次累加会让梯度变成 8 倍。不除的话，等效于学习率被放大 8 倍——训练要么发散要么曲线诡异。
+
+:::caution 这个类比在哪里不准确
+「梯度累积等价于大批」这个说法在**数学上**成立（对平均损失求梯度是线性的），但有两处不等价：
+
+1. **BatchNorm 类的层不等价**——它们的统计量按微批算。不过现代 Transformer 用 LayerNorm/RMSNorm（逐样本归一化），所以不受影响。
+2. **数值精度不完全等价**——8 次小批的浮点累加与 1 次大批的求和，舍入误差不同。差异极小，实践中可忽略。
+
+另外它也不是「免费的大批」：`grad_accum=8` 意味着每个优化步要跑 8 次前向反向，**墙钟时间也差不多是 8 倍**。省的是显存，付的是时间。
+:::
+
+### 梯度裁剪放在哪
+
+<Term id="gradient-clipping">梯度裁剪</Term>的位置只有一个正确答案：**所有微批累积完成之后、`optimizer.step()` 之前**。
+
+- 放在每个微批之后 → 裁剪的是部分梯度，等效于改变了各微批的权重。
+- 放在 `step` 之后 → 完全没用，参数已经更新了。
+- 混合精度下如果用 GradScaler，还要先 `unscale_` 再裁剪（见 [T3.5](./05-memory-speed.mdx)）。
+
+### `zero_grad(set_to_none=True)`
+
+PyTorch 的默认行为是把梯度**置零**，而 `set_to_none=True` 是把梯度张量**整个释放**。后者更好：
+
+- 省显存（梯度张量不常驻）；
+- 更快（少一次逐元素写入）；
+- 能暴露 bug（如果某个参数没收到梯度，它的 `.grad` 会是 `None` 而不是全零，更容易发现）。
+
+**2026 年没有理由不用 `set_to_none=True`**（PyTorch 2.x 已经把它设为默认，但显式写出来更清楚）。
+
+## 💻 核心代码
+
+完整的训练主循环。**这是本课的核心代码，值得逐行读**：
+
+```python
+# train.py —— 预训练主循环
+import math, time, yaml, torch
+from contextlib import nullcontext
+from src.model import GPT, GPTConfig
+from src.data.loader import MixtureLoader
+from src.utils import seed_all
+
+def main(cfg_path="configs/miniqwen-0.5b.yaml"):
+    cfg = yaml.safe_load(open(cfg_path))
+    seed_all(cfg["seed"])
+    device = "cuda"
+
+    # ---------- 1. 组装 ----------
+    model = GPT(GPTConfig(**cfg["model"])).to(device)
+    loader = MixtureLoader(cfg["data"]["mixture"], "data/tokens",
+                           cfg["model"]["block_size"], seed=cfg["seed"])
+    optimizer = model.configure_optimizers(**cfg["optim"])      # 见 T3.4
+    # bf16 不需要 GradScaler（指数位和 fp32 一样宽，不会下溢）——见 T3.5
+    amp = torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+
+    micro_bs   = cfg["train"]["micro_batch_size"]
+    accum      = cfg["train"]["grad_accum"]
+    max_steps  = cfg["train"]["max_steps"]
+    grad_clip  = cfg["train"]["grad_clip"]
+
+    # ---------- 2. 主循环 ----------
+    t0, tokens_done = time.time(), 0
+    for step in range(1, max_steps + 1):
+        lr = get_lr(step, cfg["train"])                          # 见 T3.3
+        for g in optimizer.param_groups:
+            g["lr"] = lr
+
+        # ---- 梯度累积内循环 ----
+        loss_sum = 0.0
+        for micro in range(accum):
+            x, y = loader.get_batch(micro_bs, device)
+            with amp:
+                _, loss = model(x, targets=y)
+                # ★ 必须除以 accum：backward 是累加的，不除等于学习率放大 accum 倍
+                loss = loss / accum
+            loss.backward()                                      # 梯度累积在这里发生
+            loss_sum += loss.item()
+        # ---- 累积结束，此时梯度才是完整的 ----
+
+        # ★ 裁剪必须在累积完之后、step 之前
+        gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)                    # ★ 释放而不是置零
+
+        tokens_done += micro_bs * accum * cfg["model"]["block_size"]
+
+        # ---------- 3. 记录 ----------
+        if step % cfg["train"]["log_interval"] == 0:
+            dt = time.time() - t0
+            tps = tokens_done / dt
+            print(f"step {step:>6} | loss {loss_sum:.4f} | lr {lr:.2e} "
+                  f"| gnorm {gnorm:.2f} | {tps:,.0f} tok/s "
+                  f"| MFU {mfu(model, tps):.1%}")
+
+        # ---------- 4. 评测与存档 ----------
+        if step % cfg["train"]["eval_interval"] == 0:
+            val = estimate_loss(model, loader, cfg)               # 见 T7.1
+            print(f"  >>> val loss {val:.4f}")
+            save_checkpoint(model, optimizer, loader, step, cfg)  # 见 T4.3
+
+
+@torch.no_grad()
+def estimate_loss(model, loader, cfg, iters=50):
+    """留出集评测：多取几批求平均，单批的方差太大不可信"""
+    model.eval()
+    losses = []
+    for _ in range(iters):
+        x, y = loader.get_batch(cfg["train"]["micro_batch_size"], "cuda")
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            _, loss = model(x, targets=y)
+        losses.append(loss.item())
+    model.train()                                                 # ★ 别忘了切回来
+    return sum(losses) / len(losses)
+
+
+def mfu(model, tokens_per_sec, peak_tflops=280, n_gpu=1):
+    """实测算力利用率，用来判断有没有性能问题（见 T0.3）"""
+    flops_per_token = 6 * model.num_params(non_embedding=True)
+    return flops_per_token * tokens_per_sec / (n_gpu * peak_tflops * 1e12)
+```
+
+三级冒烟的脚本：
+
+```python
+# scripts/smoke.py —— 正式开训前必须跑
+import torch, time
+from src.model import GPT, GPTConfig
+
+def level1_overfit(cfg):
+    """① 模型能不能把一个 batch 背下来——见 T2.1"""
+    model = GPT(cfg).cuda()
+    x = torch.randint(0, cfg.vocab_size, (2, 256)).cuda()
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    for _ in range(300):
+        _, loss = model(x, targets=x)
+        opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+    assert loss.item() < 0.1, f"① 失败：loss={loss.item():.3f}，模型有 bug"
+    print(f"① 过拟合单批 OK（{loss.item():.4f}）")
+
+def level2_real_data(train_fn, cfg):
+    """② 真数据 200 步，loss 应从 ln(V) 明显下降"""
+    losses = train_fn(cfg, max_steps=200, return_losses=True)
+    start, end = losses[0], sum(losses[-10:]) / 10
+    expect = torch.log(torch.tensor(float(cfg.vocab_size))).item()
+    assert abs(start - expect) < 0.5, f"② 初始 loss {start:.2f} 应接近 ln(V)={expect:.2f}"
+    assert end < start - 2.0, f"② loss 没怎么降：{start:.2f} → {end:.2f}"
+    print(f"② 真数据 200 步 OK（{start:.2f} → {end:.2f}）")
+
+def level3_throughput(train_fn, cfg, target_mfu=0.25):
+    """③ 2000 步测吞吐，MFU 太低说明有性能瓶颈"""
+    t0 = time.time()
+    tokens = train_fn(cfg, max_steps=2000, return_tokens=True)
+    tps = tokens / (time.time() - t0)
+    m = 6 * cfg.n_params_non_embed * tps / (cfg.n_gpu * cfg.peak_tflops * 1e12)
+    assert m >= target_mfu, f"③ MFU 只有 {m:.1%}，检查数据加载与注意力实现（T3.5/T4.4）"
+    print(f"③ 吞吐 OK（{tps:,.0f} tok/s，MFU {m:.1%}）")
+```
+
+<TrainingLab />
+
+拿这个实验体会主循环里各个旋钮的效果：把学习率调到极大，看 loss 怎么飞出去；把 batch 调小，看曲线怎么变毛躁。**训练循环里所有的诡异现象，在这个玩具规模上都能复现一遍**。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `micro_batch_size` | 一次前向的样本数 | 显存允许的最大值 | 调大 → 显存涨、吞吐略升；调小 → 反之 | **OOM 时第一个动它** |
+| `grad_accum` | 累积多少微批 | `全局批 ÷ (micro_bs × 卡数)` | 调大 → 等效批变大、每步更慢、显存不变 | 与 `micro_batch_size` 反向联动 |
+| `global_batch_tokens` | 每次更新吃的 token | 0.5M ~ 4M（预训练） | 调大 → 梯度更稳、可用更大 lr；超过临界批就是浪费 | 见 [T3.3](./03-lr-schedule.mdx) |
+| `grad_clip` | 梯度范数上限 | **1.0** | 调小 → 更稳但学得慢；关掉 → loss spike 风险大增 | 几乎不用改，出现 spike 时可降到 0.5 |
+| `max_steps` | 总优化步数 | `总 token ÷ 每步 token` | 决定训练长度 | 由 token 预算定 |
+| `log_interval` | 日志间隔 | 10 ~ 50 步 | 太密 → 日志刷屏且 `.item()` 会同步 GPU | 调试期用 1 |
+| `eval_interval` | 留出集评测间隔 | 500 ~ 2000 步 | 太密 → 浪费算力；太疏 → 发现问题晚 | 训练初期可加密 |
+| `eval_iters` | 每次评测取几批 | 50 ~ 200 | 太少 → 曲线噪声大，看不出趋势 | 留出集小时调大 |
+| `save_interval` | 存档间隔 | 1000 ~ 5000 步 | 太密 → 磁盘爆；太疏 → 崩溃损失大 | 按「最多能接受损失多少小时」定 |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale（7B 参考） |
+| --- | --- | --- | --- |
+| `micro_batch_size` | 16 | 8 | 4 |
+| `grad_accum` | 4 | 8 | 16 |
+| 卡数 | 1 | 8 | 64 |
+| `block_size` | 512 | 2048 | 4096 |
+| **全局批 token** | 32,768 | 1,048,576 | 4,194,304 |
+| `max_steps` | ~30,000 | ~28,600 | ~360,000 |
+| `grad_clip` | 1.0 | 1.0 | 1.0 |
+| `eval_interval` | 500 | 1000 | 2000 |
+| `save_interval` | 2000 | 2000 | 500（崩溃代价高，存得密） |
+
+:::caution 常见坑
+- **现象**：训练 loss 一直在 6~7 之间不降。**原因**：忘了 `loss = loss / accum`，等效学习率放大了 `accum` 倍。**怎么办**：这是**梯度累积最经典的 bug**。检查方法：把 `grad_accum` 改成 1 跑几十步，如果 loss 正常下降就是这个问题。
+- **现象**：日志里的 `loss` 数值比实际小 `accum` 倍。**原因**：记录的是除过的 loss。**怎么办**：像示例代码那样把 `accum` 次的 loss 加起来（`loss_sum`），或者记录时乘回去——**否则和别人的曲线没法比**。
+- **现象**：GPU 利用率忽高忽低，`log_interval=1`。**原因**：`loss.item()` 会强制 CPU 等 GPU 算完（同步点）。**怎么办**：日志间隔别设太密；或者把 loss 累积在 GPU 张量里，到记录时才 `.item()` 一次。
+- **现象**：评测之后训练 loss 突然变高。**原因**：`model.eval()` 之后忘了 `model.train()`。**怎么办**：像示例代码那样在 `estimate_loss` 里成对写；`dropout=0` 时影响不大，但一旦开了 dropout 就会出问题。
+- **现象**：梯度范数 `gnorm` 一直贴着 `grad_clip` 的值。**原因**：说明每一步都在被裁剪，学习率可能偏高。**怎么办**：健康的训练里 `gnorm` 应该大部分时间**低于**裁剪阈值，只偶尔超出。持续贴顶说明该降学习率（[T3.3](./03-lr-schedule.mdx)）。
+- **现象**：`clip_grad_norm_` 报错或返回 `nan`。**原因**：已经有梯度是 NaN 了。**怎么办**：往前查——通常是学习率过高、数据里有异常样本，或混合精度配置错误。处置流程见 [T4.4](../04-scaling/04-monitoring.mdx)。
+:::
+
+<DeepDive title="梯度累积的数学等价性，以及主循环里的隐藏同步点">
+
+**为什么除以 `accum` 就等价。** 设全局批 $B$ 被切成 $k$ 个微批，每个 $B/k$ 条样本。一次大批的损失是
+
+$$
+\mathcal{L} = \frac{1}{B}\sum_{i=1}^{B} \ell_i
+$$
+
+而第 $j$ 个微批的损失是 $\mathcal{L}_j = \frac{k}{B}\sum_{i \in \text{batch}_j} \ell_i$。累加 $k$ 个微批的梯度：
+
+$$
+\sum_{j=1}^{k} \nabla \mathcal{L}_j = \frac{k}{B}\sum_{i=1}^{B} \nabla \ell_i = k \nabla \mathcal{L}
+$$
+
+正好是 $k$ 倍。所以每个微批的 loss 要先除以 $k$，累加后才等于 $\nabla \mathcal{L}$。
+
+**PyTorch 为什么设计成累加。** `backward()` 累加而不是覆盖，正是为了支持这种「一个计算图分多次反向」的场景（还包括多任务损失、RNN 的截断反传）。代价就是**必须记得清零**——忘了 `zero_grad` 是另一个经典 bug，表现为梯度无限累积、loss 迅速发散。
+
+**主循环里的三个隐藏同步点。** 这些地方会让 CPU 停下来等 GPU，破坏流水线：
+
+1. **`loss.item()`** —— 最常见的一个。日志间隔太密时，这一个调用能吃掉 10%~20% 的吞吐。
+2. **`clip_grad_norm_`** —— 它需要算全局范数，本身包含一次归约；如果紧接着用它的返回值做 Python 判断（如 `if gnorm > 5`），就变成同步点。
+3. **`print` 里的张量** —— 任何把 GPU 张量转成 Python 数值的操作都是同步点。
+
+优化办法：把要记录的标量累积在 GPU 上的一个张量里，只在 `log_interval` 到达时一次性 `.item()`。
+
+**为什么 `set_to_none=True` 能暴露 bug。** 假设你的模型里有个参数因为某种原因没参与前向（比如条件分支没走到），用 `zero_grad()` 时它的 `.grad` 是全零张量，优化器照常更新它（AdamW 的 weight decay 仍会作用）；用 `set_to_none=True` 时它的 `.grad` 是 `None`，优化器会跳过它。后者的行为更符合预期，而且如果你写了 `assert p.grad is not None`，能立刻发现问题。
+
+**关于 `torch.compile`。** PyTorch 2.x 的 `model = torch.compile(model)` 通常能带来 10%~30% 的吞吐提升（算子融合、减少 kernel 启动开销）。但要注意三点：
+
+- **首次编译要几分钟**，冒烟测试时可以先关掉。
+- **输入形状变化会触发重编译**——所以 `block_size` 和 `micro_batch_size` 要固定。
+- 和某些自定义算子、动态控制流不兼容，出错时先关掉它排除嫌疑。
+
+建议顺序：先不开 `compile` 把三级冒烟跑通，确认正确性后再开，并重新测一次吞吐确认真的变快了。
+
+</DeepDive>
+
+:::tip 本节要点
+- 梯度累积时 **`loss` 必须除以 `grad_accum`**——这是最经典的静默 bug，症状是 loss 卡在 6~7 不降。
+- 梯度裁剪的位置只有一个正确答案：**累积完成之后、`optimizer.step()` 之前**；`grad_clip=1.0` 是几乎不用改的默认值。
+- 正式开训前过三级冒烟：过拟合单批（查模型 bug）→ 200 步真数据（查配置）→ 2000 步测 MFU（查性能），每关只要几分钟。
+- 健康的 `gnorm` 应该大部分时间低于裁剪阈值；**持续贴顶意味着学习率偏高**。
+:::
+
+<Quiz questions={[
+  {
+    q: '训练 loss 从 11 降到 6.5 之后就不动了，检查发现 `grad_accum=8` 但代码里没有 `loss = loss / accum`。会发生什么？',
+    options: [
+      '没影响，梯度会自动归一化',
+      '梯度是正确值的 8 倍，等效于学习率被放大 8 倍——通常表现为 loss 卡住不降或直接发散',
+      '训练速度变慢 8 倍',
+      '显存占用增加 8 倍',
+    ],
+    answer: 1,
+    explanation: 'PyTorch 的 backward 是累加梯度，8 次累加后梯度是单批梯度和的 8 倍（而不是平均）。这等效于把学习率乘了 8。快速验证方法：把 grad_accum 改成 1 跑几十步，如果 loss 正常下降就确认是这个问题。它不影响速度和显存。',
+  },
+  {
+    q: '梯度裁剪 `clip_grad_norm_` 应该放在训练循环的哪个位置？',
+    options: [
+      '每个微批的 backward 之后',
+      '所有微批累积完成之后、optimizer.step() 之前',
+      'optimizer.step() 之后',
+      'zero_grad 之后、前向之前',
+    ],
+    answer: 1,
+    explanation: '裁剪的对象是「这一个优化步的完整梯度」。放在每个微批之后会裁剪不完整的梯度，等效于改变各微批的相对权重；放在 step 之后完全无效（参数已经更新）；放在 zero_grad 之后时梯度还不存在。混合精度用 GradScaler 时还要先 unscale_ 再裁剪。',
+  },
+  {
+    q: '监控发现 `grad_norm` 长期稳定在 1.0（正好等于 grad_clip）。这说明？',
+    options: [
+      '训练非常稳定，是理想状态',
+      '每一步的梯度都在被裁剪，通常意味着学习率偏高——健康的训练里 gnorm 应该大部分时间低于阈值，只偶尔超出',
+      '梯度裁剪没有生效',
+      '模型已经收敛',
+    ],
+    answer: 1,
+    explanation: 'gnorm 持续贴着裁剪阈值说明原始梯度一直超标，裁剪从「安全阀」变成了「常态限流」。这时实际的更新方向被反复缩放，学习率的语义已经失真。正确处置是降低峰值学习率（见 T3.3）。收敛的表现是 loss 平台化，与 gnorm 贴顶无关。',
+  },
+]} />
+
+## 延伸阅读
+
+- [PyTorch 梯度累积文档](https://pytorch.org/docs/stable/notes/amp_examples.html#gradient-accumulation)——官方的正确写法与混合精度配合。
+- [nanoGPT 的 train.py](https://github.com/karpathy/nanoGPT/blob/master/train.py)——一个完整可读的主循环实现。
+- 上篇 [2.4 梯度下降](/docs/neural-networks/gradient-descent)、[4.6 训练稳定性](/docs/pretraining/stability)——原理背景。
+- 下一节 [T3.3 学习率、预热与批大小](./03-lr-schedule.mdx)：主循环里最关键的那个数字该填多少。

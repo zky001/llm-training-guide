@@ -1,0 +1,409 @@
+---
+sidebar_position: 4
+title: T6.4 偏好数据与奖励模型
+description: 偏好对怎么造、pairwise loss 怎么写、RM 训好没有怎么判断、怎么防它被钻空子。
+---
+
+# T6.4 偏好数据与奖励模型
+
+SFT 教会了模型「按格式回答」，但没教它「哪个回答更好」。示范数据只有一个标准答案，而现实里同一个问题有无数种回答，好坏是**比较**出来的。
+
+上篇 [5.3 节](/docs/post-training/rlhf)讲了 <Term id="rlhf">RLHF</Term> 的原理。这一节讲第一步的工程：**造偏好数据、训一个<Term id="reward-model">奖励模型</Term>、并判断它到底训好了没有。**
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 采样候选回答<br/>同一问题生成 N 个"] --> B["2. 标注偏好<br/>人工 / AI / 规则"]
+    B --> C["3. 构造 pair<br/>chosen vs rejected"]
+    C --> D["4. 训 RM<br/>pairwise ranking loss"]
+    D --> E["5. 测一致率<br/>留出集上和人类一致吗"]
+    E --> F{"一致率 > 65%？"}
+    F -->|否| G["查数据质量<br/>或加数据"]
+    G --> B
+    F -->|是| H["6. 查偏差<br/>长度 / 格式 / 位置"]
+    H --> I["✅ 交给 T6.5 DPO<br/>或 PPO"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 用 SFT 模型对同一问题采样多个回答 | 候选池 |
+| 2 | 判断哪个更好 | 偏好标注 |
+| 3 | 组成 `(prompt, chosen, rejected)` 三元组 | <Term id="preference-data">偏好数据集</Term> |
+| 4 | 用排序损失训练打分模型 | 奖励模型 |
+| 5 | 在留出集上测与人类判断的一致率 | 一致率报告 |
+| 6 | 检查长度、格式等系统性偏差 | 偏差报告 |
+
+## 🧭 方法论
+
+### 偏好从哪来：三条路
+
+| 来源 | 成本 | 质量 | 什么时候用 |
+| --- | --- | --- | --- |
+| **人工标注** | 高（每对几元到几十元） | 最高，但一致率也只有 70%~80% | 关键领域、最终校准 |
+| **<Term id="rlaif">AI 标注</Term>**（强模型当裁判） | 低（每对几分钱） | 接近人类，有自身偏差 | **大规模数据的主力** |
+| **规则/验证器** | 极低 | 在可验证任务上完美 | 数学、代码（见 [T6.6](./06-grpo.mdx)） |
+
+2026 年的主流做法是**混合**：AI 标注做量，人工标注做校准和抽检。
+
+一个关键数字：**人类之间的标注一致率通常只有 70%~80%**。这意味着奖励模型的准确率上限就在这附近——**RM 在留出集上达到 70% 就已经是可用的，追求 90% 通常意味着过拟合或者数据太简单**。
+
+### 候选回答怎么采样
+
+要造出「有区分度」的偏好对，候选回答必须有质量差异，但又不能差太远（那样学不到细微的判断）：
+
+| 采样方式 | 差异度 | 说明 |
+| --- | --- | --- |
+| 同一模型不同温度 | 小 | 差异太小，标注者难以区分 |
+| **同一模型 temperature=1.0 采 4~8 个** | **适中** | **标准做法** |
+| 不同模型（强 vs 弱） | 大 | 学到的是「模型识别」而不是「质量判断」 |
+| 人写的 vs 模型写的 | 很大 | 同上，RM 会学会识别文风 |
+
+**推荐：用 SFT 模型自己采 4~8 个回答，两两比较或选最好最差配对。** 这样 RM 学到的是「在当前模型的输出分布上，什么更好」——正是后续 DPO/PPO 需要的。
+
+### RM 的训练目标
+
+<Term id="bradley-terry">Bradley-Terry 模型</Term>把「A 比 B 好」换算成分数差：
+
+给 chosen 打分 $r_c$、rejected 打分 $r_j$，训练目标是让 $r_c - r_j$ 尽量大：
+
+$$
+\mathcal{L} = -\log \sigma(r_c - r_j)
+$$
+
+实现上就是：模型输出一个标量分数（把语言模型的输出头换成一个 1 维的），然后用这个损失。
+
+### 怎么判断 RM 训好了
+
+**只看训练 loss 是不够的。** 四项检查：
+
+| 检查 | 健康标准 | 说明 |
+| --- | --- | --- |
+| ① 留出集准确率 | **65% ~ 75%** | 高于 85% 要警惕过拟合或数据太简单 |
+| ② 分数分布 | 有区分度，不塌缩到一个值 | 塌缩说明学不到东西 |
+| ③ **长度相关性** | 相关系数 \|r\| < 0.3 | **最重要的偏差检查** |
+| ④ 位置/格式偏差 | 交换顺序后判断一致 | 检查是否学了表面特征 |
+
+**第 ③ 项是重点：长度偏差是奖励模型最经典的失效模式。** 标注者倾向于认为长回答更详细更好，RM 学到这一点后，用它做 RL 会让模型疯狂灌水——这就是上篇 [5.5 节](/docs/post-training/dpo-grpo)说的 <Term id="reward-hacking">奖励钻空子</Term>。
+
+:::caution 这个类比在哪里不准确
+把奖励模型说成「裁判」很形象，但有个重要偏差：**人类裁判懂规则，RM 只是学会了模仿标注者的选择模式**。它没有「什么是好回答」的概念，只有「什么样的文本在训练数据里更常被选中」。
+
+后果是：RM 在**训练数据分布之内**判断力尚可，一旦模型的输出偏离那个分布（RL 训练久了必然如此），RM 的打分就会失去意义——它可能给一段完全无意义但具备某些表面特征的文本打出高分。这就是为什么 PPO 需要 <Term id="kl-penalty">KL 惩罚</Term>把模型拴住，也是为什么 RM 需要定期用新采样的数据重训。
+:::
+
+## 💻 核心代码
+
+### 候选采样与配对
+
+```python
+# scripts/build_preference.py —— 构造偏好数据
+import torch, json, itertools
+
+@torch.no_grad()
+def sample_candidates(model, tokenizer, prompts, n=6, temperature=1.0, max_new=512):
+    """★ 用 SFT 模型自己采样：这样 RM 学到的是「在当前分布上什么更好」，
+       而不是「哪个模型写的」。"""
+    out = []
+    for p in prompts:
+        ids = tokenizer.apply_chat_template(
+            [{"role": "user", "content": p}], add_generation_prompt=True,
+            return_tensors="pt").cuda()
+        gen = model.generate(ids, do_sample=True, temperature=temperature,
+                             top_p=0.95, max_new_tokens=max_new,
+                             num_return_sequences=n)
+        texts = [tokenizer.decode(g[ids.shape[1]:], skip_special_tokens=True)
+                 for g in gen]
+        out.append({"prompt": p, "candidates": list(dict.fromkeys(texts))})  # 去重
+    return out
+
+
+def make_pairs(scored: list[dict], min_gap=1.0, max_pairs_per_prompt=3):
+    """由打过分的候选构造 pair。
+       ★ 只保留分差足够大的对——分差小的对噪声大，学不到东西反而添乱。"""
+    pairs = []
+    for item in scored:
+        cands = sorted(item["scored"], key=lambda c: -c["score"])
+        for a, b in itertools.combinations(cands, 2):
+            if a["score"] - b["score"] < min_gap:
+                continue
+            pairs.append({"prompt": item["prompt"],
+                          "chosen": a["text"], "rejected": b["text"],
+                          "gap": a["score"] - b["score"]})
+    # 每个 prompt 最多取分差最大的几对，避免长 prompt 主导数据集
+    by_prompt = {}
+    for p in pairs:
+        by_prompt.setdefault(p["prompt"], []).append(p)
+    out = []
+    for ps in by_prompt.values():
+        out.extend(sorted(ps, key=lambda x: -x["gap"])[:max_pairs_per_prompt])
+    print(f"生成 {len(out):,} 个偏好对（来自 {len(by_prompt):,} 个 prompt）")
+    return out
+```
+
+### AI 标注（去偏版本）
+
+```python
+# scripts/ai_judge.py —— 用强模型做偏好标注
+JUDGE_PROMPT = """比较两个回答的质量，只考虑：准确性、是否切题、逻辑清晰度。
+明确不要考虑：回答长度、是否使用了列表或标题、措辞是否华丽。
+
+问题：{prompt}
+
+回答 A：
+{a}
+
+回答 B：
+{b}
+
+先用一句话说明理由，最后单独一行输出 "更好：A" 或 "更好：B"。"""
+
+def ai_annotate(judge_model, prompt, a, b):
+    """★ 两个去偏措施：
+       ① 提示词里明确排除长度和格式因素
+       ② 交换顺序各判一次——位置偏差是 LLM 裁判的已知问题（上篇 7.5 节）"""
+    v1 = judge_model(JUDGE_PROMPT.format(prompt=prompt, a=a, b=b))
+    v2 = judge_model(JUDGE_PROMPT.format(prompt=prompt, a=b, b=a))   # 交换
+
+    pick1 = "A" if "更好：A" in v1 else "B"
+    pick2 = "A" if "更好：A" in v2 else "B"
+
+    # 交换后应该给出相反的字母；不一致说明裁判没主见，这条数据丢掉
+    if (pick1 == "A") == (pick2 == "A"):
+        return None                       # 位置偏差主导，不可信
+    return "a" if pick1 == "A" else "b"
+```
+
+### RM 训练
+
+```python
+# src/rm/model.py —— 奖励模型：语言模型 + 标量输出头
+import torch, torch.nn as nn
+from transformers import AutoModel
+
+class RewardModel(nn.Module):
+    def __init__(self, base_name: str):
+        super().__init__()
+        self.backbone = AutoModel.from_pretrained(base_name, torch_dtype=torch.bfloat16)
+        h = self.backbone.config.hidden_size
+        self.head = nn.Linear(h, 1, bias=False)
+        # ★ 小初始化：让初始分数集中在 0 附近，训练更稳
+        nn.init.normal_(self.head.weight, std=1 / (h ** 0.5))
+
+    def forward(self, input_ids, attention_mask):
+        out = self.backbone(input_ids=input_ids, attention_mask=attention_mask)
+        # ★ 取「最后一个非补白位置」的隐状态打分——它看过了全部内容
+        last_idx = attention_mask.sum(dim=1) - 1
+        pooled = out.last_hidden_state[torch.arange(len(last_idx)), last_idx]
+        return self.head(pooled).squeeze(-1)      # (B,)
+
+
+def rm_loss(chosen_scores, rejected_scores, margin=0.0):
+    """Bradley-Terry 的负对数似然：让 chosen 的分数高过 rejected。
+       margin > 0 时要求分差至少这么大，能减少「刚好压线」的情况。"""
+    return -torch.nn.functional.logsigmoid(
+        chosen_scores - rejected_scores - margin).mean()
+```
+
+```python
+# scripts/train_rm.py —— RM 训练循环
+def train_rm(model, dataloader, epochs=1, lr=9e-6):
+    """★ RM 的学习率比 SFT 还小（约 1e-5 量级），且通常只训 1 个 epoch——
+       它极容易过拟合，2 个 epoch 后留出集准确率往往就开始下降。"""
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, betas=(0.9, 0.95))
+    for epoch in range(epochs):
+        for batch in dataloader:
+            # 把 chosen 和 rejected 拼成一个批一起前向，省一次调用
+            ids = torch.cat([batch["chosen_ids"], batch["rejected_ids"]]).cuda()
+            mask = torch.cat([batch["chosen_mask"], batch["rejected_mask"]]).cuda()
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                scores = model(ids, mask)
+                c, r = scores.chunk(2)
+                loss = rm_loss(c, r)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step(); opt.zero_grad(set_to_none=True)
+```
+
+### 四项检查
+
+```python
+# scripts/eval_rm.py —— RM 质量与偏差检查
+import numpy as np, torch
+
+@torch.no_grad()
+def evaluate_rm(model, eval_pairs, tokenizer):
+    cs, rs, c_lens, r_lens = [], [], [], []
+    for p in eval_pairs:
+        c = model(*encode(p["prompt"], p["chosen"], tokenizer)).item()
+        r = model(*encode(p["prompt"], p["rejected"], tokenizer)).item()
+        cs.append(c); rs.append(r)
+        c_lens.append(len(p["chosen"])); r_lens.append(len(p["rejected"]))
+
+    cs, rs = np.array(cs), np.array(rs)
+
+    # ① 准确率：健康区间 65%~75%
+    acc = (cs > rs).mean()
+    print(f"① 留出集准确率 {acc:.1%}", end="  ")
+    print("✅" if 0.62 <= acc <= 0.82 else
+          ("⚠️ 偏低，检查数据质量" if acc < 0.62 else "⚠️ 偏高，可能过拟合或数据太简单"))
+
+    # ② 分数分布：不能塌缩
+    allscores = np.concatenate([cs, rs])
+    print(f"② 分数分布 均值 {allscores.mean():.2f} 标准差 {allscores.std():.2f}", end="  ")
+    print("✅" if allscores.std() > 0.5 else "⚠️ 分布塌缩，RM 没学到区分")
+
+    # ③ ★ 长度偏差：最重要的一项
+    lens = np.concatenate([c_lens, r_lens])
+    corr = np.corrcoef(allscores, lens)[0, 1]
+    print(f"③ 分数-长度相关 {corr:+.2f}", end="  ")
+    print("✅" if abs(corr) < 0.3 else "🚨 长度偏差严重！用它做 RL 会导致模型灌水")
+
+    # ④ 长度控制下的准确率：只看「chosen 更短」的那些对
+    short_win = [(c > r) for c, r, cl, rl in zip(cs, rs, c_lens, r_lens) if cl < rl]
+    if short_win:
+        print(f"④ chosen 更短时的准确率 {np.mean(short_win):.1%}", end="  ")
+        print("✅" if np.mean(short_win) > 0.5 else "🚨 RM 基本只在按长度打分")
+    return dict(acc=acc, length_corr=corr)
+```
+
+<RlhfLab />
+
+用这个实验建立对偏好学习的直觉：给同一个问题的不同回答排序，看奖励模型如何从你的排序里学出打分函数。**特别注意：如果你的排序里长回答总是排前面，学出来的打分函数会强烈偏好长度**——这正是本节反复强调的偏差来源。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| RM 底座 | 用哪个模型做 RM | **与被训模型同规模或更小** | 更大的 RM 判断更准但更贵 | 一般用 SFT 后的模型初始化 |
+| `peak_lr` | RM 学习率 | **5e-6 ~ 1e-5** | 比 SFT 还小 | 准确率不涨时可略提 |
+| `epochs` | 训几轮 | **1**（最多 2） | 2 轮后留出集准确率通常开始下降 | 数据极少时可到 2 |
+| 偏好对数量 | 数据规模 | 1 万 ~ 20 万对 | 少于 5000 对判断力不足 | — |
+| `margin` | 分差下限 | 0.0（或按标注置信度设） | 设正值能减少「压线」情况 | 数据噪声大时可试 |
+| `min_gap`（造对时） | 候选分差门槛 | 1.0（在 1~10 分制下） | 太低 → 噪声对多；太高 → 数据少 | 按标注分制调整 |
+| 候选采样数 `n` | 每题采几个回答 | 4 ~ 8 | 更多 → 对更多样但成本高 | — |
+| 采样温度 | 候选多样性 | **1.0** | 太低 → 候选雷同；太高 → 质量太差 | — |
+
+**三档配方**：
+
+| | 快速试水 | 认真出活（本课 base） | 追求上限 |
+| --- | --- | --- | --- |
+| 偏好对数量 | 3000 | **2 万** | 20 万 |
+| 标注方式 | 全 AI 标注 | AI 标注 + 10% 人工校准 | 人工为主 + AI 扩量 |
+| RM 底座 | 0.5B | 0.5B（SFT 后的模型） | 7B（比策略模型大） |
+| `peak_lr` | 1e-5 | 9e-6 | 5e-6 |
+| `epochs` | 2 | 1 | 1 |
+| 留出集 | 300 对 | 2000 对 | 5000 对（人工标注） |
+| 目标准确率 | > 62% | **65%~75%** | 70%~78% |
+| 耗时 | 20 分钟 | 2 小时 | 1 天 |
+
+:::caution 常见坑
+- **现象**：RM 留出集准确率 92%，看起来很棒。**原因**：多半是数据太简单（chosen 和 rejected 差距悬殊，比如一个是正常回答一个是乱码），或者过拟合。**怎么办**：健康区间是 65%~75%——**因为人类之间的一致率也只有 70%~80%**。太高的准确率说明 RM 学的是表面特征。
+- **现象**：用 RM 做 RL 之后，模型的回答越来越长，全是废话。**原因**：长度偏差。**怎么办**：训 RM 前就查分数-长度相关性（检查 ③）；标注提示词里明确排除长度因素；必要时在 RM 分数里减去长度惩罚项。
+- **现象**：RM 的分数全都挤在一个很窄的范围。**原因**：学习率太小，或者偏好对的区分度太低。**怎么办**：检查 `min_gap`——分差太小的对应该被过滤掉。
+- **现象**：AI 标注的结果换个顺序就变。**原因**：位置偏差，LLM 裁判的已知问题（上篇 [7.5 节](/docs/evaluation/llm-judge)）。**怎么办**：像示例代码那样**交换顺序判两次**，不一致的直接丢弃——这能显著提升数据质量。
+- **现象**：RM 训好了，但在 RL 训练几百步后就失效（模型分数飙升但实际质量下降）。**原因**：模型的输出分布漂移到了 RM 的训练分布之外。**怎么办**：这是 RM 的固有局限；缓解办法是 KL 惩罚拴住模型（[T6.5](./05-dpo.mdx)），以及**用新采样的数据定期重训 RM**。
+- **现象**：用不同模型（强 vs 弱）生成的回答配对。**原因**：图省事。**怎么办**：这样 RM 会学会「识别哪个模型写的」而不是「判断质量」，在后续 RL 里毫无用处。**候选必须来自同一个模型（通常就是待优化的 SFT 模型）。**
+:::
+
+<DeepDive title="Bradley-Terry 模型的推导，以及长度偏差的成因与对策">
+
+**从偏好到分数。** Bradley-Terry 模型假设每个回答有一个潜在的「质量分」$r$，人类选择 A 而非 B 的概率是：
+
+$$
+P(A \succ B) = \frac{e^{r_A}}{e^{r_A} + e^{r_B}} = \sigma(r_A - r_B)
+$$
+
+给定一批标注 $\{(x, y_c, y_j)\}$，最大化似然等价于最小化：
+
+$$
+\mathcal{L} = -\mathbb{E}\left[\log \sigma\big(r_\theta(x, y_c) - r_\theta(x, y_j)\big)\right]
+$$
+
+这就是代码里的 `rm_loss`。
+
+**两个重要性质：**
+
+1. **分数只有相对意义。** 给所有分数加同一个常数，损失完全不变。所以 RM 的绝对分值没有意义，只有分差有意义——这也是为什么 PPO 里要对奖励做归一化。
+2. **它只建模了「二选一」。** 如果标注是「三个选项排序」，可以拆成 3 个 pair；但如果标注带有「差不多」这样的平局，BT 模型无法直接表达（需要扩展到 Rao-Kupper 模型之类）。
+
+**长度偏差的三重成因。**
+
+1. **标注者偏差。** 人类在快速标注时，长回答看起来「更用心」，尤其在不熟悉的领域。这是最主要的来源。
+2. **信息量混淆。** 长回答确实常常包含更多信息，所以「长 → 好」在数据里有真实的相关性——RM 学到的不全是错的，只是过度了。
+3. **模型偏差。** 用 LLM 做裁判时，它自身也有长度偏好（上篇 [7.5 节](/docs/evaluation/llm-judge)），会把这个偏差传递给 RM。
+
+**四种对策，效果递增：**
+
+| 方法 | 做法 | 效果 |
+| --- | --- | --- |
+| 提示词约束 | 标注时明确说「不要考虑长度」 | 有帮助，但不彻底 |
+| 长度平衡采样 | 构造 pair 时保证 chosen 有一半更短 | 有效，代价是丢弃一些数据 |
+| 显式长度惩罚 | RM 分数减去 $\lambda \cdot \text{len}$ | 简单有效，但 $\lambda$ 要调 |
+| 长度解耦训练 | 训练时把长度作为额外输入让模型「解释掉」它 | 最彻底，实现复杂 |
+
+**实践建议：提示词约束 + 长度平衡采样 + 检查 ③④，这三样组合起来已经能把问题压到可接受范围。**
+
+**RM 的规模该多大？** 一个反复被问的问题。经验结论：
+
+- **RM 与策略模型同规模**是标准做法，判断力够用。
+- **RM 更大**（比如 7B RM 训 0.5B 策略）判断更准，但推理成本高——PPO 训练时每个 rollout 都要过 RM。
+- **RM 更小**在简单任务上可行，复杂任务上判断力不足。
+
+对本课的 0.5B 规模，用 SFT 后的模型初始化 RM 是最省事的选择（backbone 已经理解了对话格式）。
+
+**为什么 RM 只训 1 个 epoch。** RM 的过拟合速度比 SFT 还快，原因是任务更「窄」——它只需要学一个排序函数，很容易记住训练集里每对的答案。经验上第 2 个 epoch 之后留出集准确率就开始下降。
+
+**RM 会失效这件事有多严重。** Gao 等人（2022）系统研究了「RM 过优化」：用 RM 做 RL 时，随着 KL 距离增大，**真实质量先上升后下降，而 RM 分数一路上升**。两条曲线的分叉点就是该停止的地方。这个现象是 KL 惩罚存在的根本理由，也说明：**RM 分数不是目标，它只是真实目标的一个在有限范围内可信的代理。**
+
+</DeepDive>
+
+:::tip 本节要点
+- 候选回答必须**来自同一个模型**（通常是待优化的 SFT 模型）；用强弱不同的模型配对，RM 会学成「模型识别器」。
+- RM 留出集准确率的健康区间是 **65%~75%**——人类之间的一致率也只有 70%~80%，**准确率 90% 是警报而不是喜讯**。
+- **分数-长度相关系数必须查**（\|r\| < 0.3）：长度偏差是 RM 最经典的失效模式，会让后续 RL 训出灌水模型。
+- RM 只训 **1 个 epoch**，学习率 5e-6~1e-5；它的分数只有相对意义，且只在训练分布附近可信——这是 KL 惩罚存在的理由。
+:::
+
+<Quiz questions={[
+  {
+    q: '你训的奖励模型在留出集上准确率达到 93%。应该怎么看待这个数字？',
+    options: [
+      '非常好，说明 RM 训得很成功',
+      '这是警报：人类标注者之间的一致率也只有 70%~80%，93% 通常意味着数据太简单（如正常回答 vs 乱码）或 RM 学到了表面特征（如长度）',
+      '正常，RM 本来就该比人类准',
+      '说明数据量太少',
+    ],
+    answer: 1,
+    explanation: '偏好判断本身带有主观性，人类之间都只有 70%~80% 的一致率，所以 RM 的可达上限也在这附近。超过 85% 几乎总是意味着：偏好对的区分度过大（学的是「哪个不是乱码」而非细微质量差异），或者 RM 抓住了某个表面特征。健康区间是 65%~75%。',
+  },
+  {
+    q: '为什么必须检查奖励模型的「分数-长度相关系数」？',
+    options: [
+      '为了估算推理成本',
+      '因为长度偏差是 RM 最经典的失效模式：标注者倾向认为长回答更好，RM 学到后用它做 RL 会让模型疯狂灌水凑长度（奖励钻空子）',
+      '为了判断数据是否够多',
+      '因为长回答的分数计算更不稳定',
+    ],
+    answer: 1,
+    explanation: '如果 RM 本质上在按长度打分，用它做 RL 优化的结果就是模型学会写又长又空的回答——分数飙升但质量下降。这是 RLHF 最常见的翻车方式。检查方法是算分数与长度的相关系数（应 < 0.3），以及看「chosen 更短」的那些对上准确率是否仍高于 50%。',
+  },
+  {
+    q: '构造偏好数据时，用 GPT 级强模型的回答当 chosen、用自己 0.5B 模型的回答当 rejected。这么做的问题是？',
+    options: [
+      '没有问题，强模型的回答确实更好',
+      'RM 会学会「识别哪个模型写的」（文风、习惯用语）而不是「判断质量」，在后续 RL 里毫无用处——候选必须来自同一个模型',
+      '侵犯了强模型的版权',
+      '数据量不够',
+    ],
+    answer: 1,
+    explanation: '两个模型的输出在文风、句式、常用词上有系统性差异，RM 学这些表面特征就能拿到很高的准确率，根本不需要理解质量。但后续 RL 优化的是自己的模型，它的输出全部落在「rejected 那一侧的分布」里，RM 给不出有意义的区分。正确做法是用待优化的 SFT 模型自己采样多个回答再比较。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Training language models to follow instructions with human feedback (Ouyang et al., 2022)](https://arxiv.org/abs/2203.02155)——InstructGPT，RM 训练流程的经典描述。
+- [Scaling Laws for Reward Model Overoptimization (Gao et al., 2022)](https://arxiv.org/abs/2210.10760)——RM 分数与真实质量分叉的量化研究。
+- 上篇 [5.3 RLHF](/docs/post-training/rlhf)、[7.5 模型当裁判](/docs/evaluation/llm-judge)——原理与裁判偏差背景。
+- 下一节 [T6.5 DPO 实操](./05-dpo.mdx)：跳过强化学习，直接用偏好数据优化。

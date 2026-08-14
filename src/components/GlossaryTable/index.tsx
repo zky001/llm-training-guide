@@ -30,6 +30,15 @@ const CHAPTER_NAMES: Record<string, string> = {
   A6: '下篇 A6 · 智能体上电脑',
   A7: '下篇 A7 · 评测与可靠性',
   A8: '下篇 A8 · 安全与未来',
+  T0: '实战篇 T0 · 开工准备',
+  T1: '实战篇 T1 · 数据工程',
+  T2: '实战篇 T2 · 模型实现',
+  T3: '实战篇 T3 · 预训练主循环',
+  T4: '实战篇 T4 · 规模化与稳定性',
+  T5: '实战篇 T5 · 中期训练',
+  T6: '实战篇 T6 · 后训练',
+  T7: '实战篇 T7 · 评测与迭代',
+  T8: '实战篇 T8 · 交付上线',
 };
 
 /** 附录术语表页面：按章分组 + 即时搜索 */
@@ -52,11 +61,12 @@ export default function GlossaryTable() {
       if (!byChapter.has(key)) byChapter.set(key, []);
       byChapter.get(key)!.push(e);
     }
-    // 阅读顺序：上篇（数字 0~8）→ 中篇（K）→ 下篇（A）
+    // 阅读顺序：上篇（数字 0~8）→ 中篇（K）→ 下篇（A）→ 实战篇（T）
     const rank = (c: string) => {
       if (/^\d/.test(c)) return `0_${c.padStart(2, '0')}`;
       if (c.startsWith('K')) return `1_${c}`;
       if (c.startsWith('A')) return `2_${c}`;
+      if (c.startsWith('T')) return `3_${c}`;
       return `9_${c}`;
     };
     return [...byChapter.entries()].sort(([a], [b]) => rank(a).localeCompare(rank(b)));

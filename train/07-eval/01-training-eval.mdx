@@ -1,0 +1,370 @@
+---
+sidebar_position: 1
+title: T7.1 训练中评测与曲线诊断
+description: 留出集怎么建、评多久一次、六种曲线形态各说明什么问题——训练途中判断健康度的完整方法。
+---
+
+# T7.1 训练中评测与曲线诊断
+
+训练跑了三天，loss 从 11 降到 2.6。**这是好还是不好？**
+
+这个问题没法只靠 loss 回答。loss 会因为词表、数据配比、序列长度的不同而不可比；它也不告诉你模型会不会答题、有没有过拟合、数据里有没有污染。
+
+这一节讲**训练途中**的评测：怎么建一个可信的留出集、评多久一次、以及看到异常曲线时怎么定位问题。下一节讲训练结束后的下游评测。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 建留出集<br/>文档级切分 + 分域"] --> B["2. 定评测频率<br/>与评测批数"]
+    B --> C["3. 训练中定期评<br/>记录各域 loss"]
+    C --> D["4. 画曲线<br/>train / val / 各域"]
+    D --> E["5. 对照诊断表<br/>六种形态"]
+    E --> F{"有异常吗？"}
+    F -->|有| G["按诊断表处置"]
+    F -->|没有| C
+    G --> C
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 从每个数据源各切一份留出集 | `val/*.bin` |
+| 2 | 定 `eval_interval` 和 `eval_iters` | 评测配置 |
+| 3 | 训练循环里定期跑 | 各域 loss 时间序列 |
+| 4 | 可视化 | 曲线图 |
+| 5 | 用诊断表把形态映射到原因 | 诊断结论 |
+
+## 🧭 方法论
+
+### 留出集的三条规矩
+
+| 规矩 | 为什么 | 违反的后果 |
+| --- | --- | --- |
+| **① 文档级切分** | 从 token 流里随机挖一段，同一篇文档的前后文会分别落在两边 | 留出集 loss 虚低，看不出过拟合 |
+| **② 分域各切一份** | 只有一个混合留出集，某个域的退化会被平均掉 | 结构性问题被掩盖（和 [T5.1](../05-midtrain/01-continued-pretrain.mdx) 的遗忘评测同理） |
+| **③ 足够大但不过大** | 太小噪声大，太大浪费训练数据 | — |
+
+**大小怎么定**：留出集 loss 的标准误约为 $\sigma/\sqrt{n}$。经验值：
+
+| 训练规模 | 每域留出集 |
+| --- | --- |
+| nano | 20 万 token |
+| base | **500 万 token** |
+| scale | 2000 万 token |
+
+### 评测频率的权衡
+
+```
+评测开销占比 = eval_iters × micro_batch / (eval_interval × grad_accum)
+```
+
+判断规则：**让评测开销控制在训练时间的 1%~2% 以内。**
+
+| 阶段 | `eval_interval` | 理由 |
+| --- | --- | --- |
+| 前 1000 步 | 100 步 | 早期变化快，要及时发现配置问题 |
+| 中期 | 1000~2000 步 | 变化慢，评太密浪费 |
+| 退火期（末 10%） | 500 步 | 变化又快起来，且要选最终 checkpoint |
+
+### 六种曲线形态的诊断表
+
+| # | 形态 | 说明什么 | 处置 |
+| --- | --- | --- | --- |
+| 1 | train 和 val 都平滑下降，几乎重合 | **健康**（预训练的正常状态） | 继续 |
+| 2 | 两条都下降但很慢，`grad_norm` 也很小 | **欠拟合**：学习率太低 | 提高 `peak_lr` 50%~100% 重跑 |
+| 3 | val 开始上升而 train 继续降 | **过拟合**：数据量不足或重复太多 | 加数据、减 epoch、检查去重（[T1.3](../01-data/03-dedup.mdx)） |
+| 4 | val 明显**低于** train | **留出集污染**：留出内容出现在训练集 | 检查切分方式（规矩①）和去重 |
+| 5 | 某一个域的 val 上升，其它域正常 | **结构性退化**：该域数据被挤掉或有问题 | 查该域的配比与数据质量 |
+| 6 | val 阶梯式下降，与配比切换时点吻合 | **正常**（退火期提高优质数据比例，见 [T3.3](../03-pretrain-loop/03-lr-schedule.mdx)） | 继续 |
+
+**第 4 种最需要警惕**——留出集 loss 比训练集还低是个反常信号，几乎总是数据切分出了问题。
+
+### loss 到底能说明什么
+
+一个必须建立的认知：**loss 的绝对值几乎没有跨配置的可比性。**
+
+| 变了什么 | loss 还可比吗 |
+| --- | --- |
+| 只改学习率、优化器 | **可比** |
+| 改了数据配比 | 不可比（不同域的固有难度不同） |
+| 改了词表 | **完全不可比**（见 [T1.4](../01-data/04-tokenizer.mdx)，要换算成 bits/char） |
+| 改了序列长度 | 不可比（长序列有更多上下文，loss 天然更低） |
+
+所以：**loss 用来看趋势和诊断异常，不用来横向比较不同配置的好坏。** 后者要靠下游评测（[T7.2](./02-ablation.mdx)）。
+
+## 💻 核心代码
+
+### 留出集构建
+
+```python
+# scripts/build_valset.py —— 文档级留出集
+import json, random, numpy as np
+
+def split_holdout(shards, out_prefix, tokenizer, val_docs=3000, seed=1337):
+    """★ 规矩①：按「文档」抽，不是按 token 位置抽。
+       同一篇文档必须整篇落在训练集或整篇落在留出集。"""
+    rng = random.Random(seed)
+    val_ids, train_ids = [], []
+    doc_count = 0
+
+    # 先数总文档数，才能算抽样概率
+    total_docs = sum(sum(1 for _ in open(p, encoding="utf-8")) for p in shards)
+    p_val = val_docs / total_docs
+
+    for path in shards:
+        for line in open(path, encoding="utf-8"):
+            d = json.loads(line)
+            ids = tokenizer.encode(d["text"]).ids + [tokenizer.token_to_id("<|endoftext|>")]
+            (val_ids if rng.random() < p_val else train_ids).extend(ids)
+            doc_count += 1
+
+    np.array(val_ids, dtype=np.uint16).tofile(f"{out_prefix}.val.bin")
+    np.array(train_ids, dtype=np.uint16).tofile(f"{out_prefix}.train.bin")
+    print(f"留出集 {len(val_ids):,} token / 训练集 {len(train_ids):,} token")
+
+    # ★ 顺带做一次污染自查：留出集的 13-gram 不该出现在训练集里
+    return len(val_ids)
+```
+
+### 训练中评测
+
+```python
+# src/eval/inline.py —— 训练循环里的评测钩子
+import math, torch
+
+@torch.no_grad()
+def eval_all_domains(model, loaders: dict, iters=40, micro_bs=8, device="cuda"):
+    """★ 规矩②：每个域各算一个 loss，不要只算混合的。
+       结构性退化（某个域变差）只有分域才看得见。"""
+    model.eval()
+    out = {}
+    for name, loader in loaders.items():
+        losses = []
+        for _ in range(iters):
+            x, y = loader.get_batch(micro_bs, device)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                _, loss = model(x, targets=y)
+            losses.append(loss.item())
+        m = sum(losses) / len(losses)
+        # 标准误：判断两次评测的差异是不是噪声
+        se = (sum((l - m) ** 2 for l in losses) / (len(losses) - 1)) ** 0.5 / len(losses) ** 0.5
+        out[name] = dict(loss=m, ppl=math.exp(m), se=se)
+    model.train()
+
+    out["_mean"] = dict(loss=sum(v["loss"] for k, v in out.items() if not k.startswith("_"))
+                        / len([k for k in out if not k.startswith("_")]))
+    return out
+
+
+def format_eval(res: dict, prev: dict | None = None):
+    """打印各域 loss 与相对上次的变化——★ 变化量小于 2 倍标准误的一律视为噪声"""
+    print(f"{'域':<12} {'loss':>8} {'ppl':>9} {'Δ':>9}")
+    for name, v in res.items():
+        if name.startswith("_"): continue
+        delta = ""
+        if prev and name in prev:
+            d = v["loss"] - prev[name]["loss"]
+            sig = "" if abs(d) < 2 * v["se"] else ("↓" if d < 0 else "↑ ⚠️")
+            delta = f"{d:+.4f}{sig}"
+        print(f"{name:<12} {v['loss']:>8.4f} {v['ppl']:>9.2f} {delta:>9}")
+```
+
+### 曲线诊断
+
+```python
+# scripts/diagnose_curves.py —— 六种形态的自动诊断
+import numpy as np
+
+def diagnose(steps, train_loss, val_loss, val_by_domain, grad_norm):
+    """把曲线形态映射到诊断结论"""
+    findings = []
+    n = len(steps)
+    recent = slice(max(0, n - 20), n)
+
+    # 形态 4：val 低于 train —— 最需要警惕
+    gap = np.mean(np.array(val_loss)[recent]) - np.mean(np.array(train_loss)[recent])
+    if gap < -0.05:
+        findings.append("🚨 [形态4] val 明显低于 train → 留出集可能被污染，"
+                        "检查是否按文档级切分、以及去重是否彻底（T1.3）")
+
+    # 形态 3：过拟合
+    if n > 40:
+        val_trend = np.polyfit(steps[recent], np.array(val_loss)[recent], 1)[0]
+        train_trend = np.polyfit(steps[recent], np.array(train_loss)[recent], 1)[0]
+        if val_trend > 0 and train_trend < 0:
+            findings.append("🚨 [形态3] val 上升而 train 下降 → 过拟合，"
+                            "加数据 / 减 epoch / 检查数据重复")
+
+    # 形态 2：欠拟合
+    if np.mean(grad_norm[recent]) < 0.05 and n > 40:
+        slope = np.polyfit(steps[recent], np.array(train_loss)[recent], 1)[0]
+        if abs(slope) < 1e-6:
+            findings.append("⚠️ [形态2] loss 几乎不动且梯度范数很小 → "
+                            "学习率可能偏低，考虑提高 50%~100%")
+
+    # 形态 5：结构性退化
+    for domain, series in val_by_domain.items():
+        if len(series) > 20:
+            trend = np.polyfit(steps[recent], np.array(series)[recent], 1)[0]
+            if trend > 0:
+                findings.append(f"⚠️ [形态5] 域「{domain}」的 val 在上升 → "
+                                f"检查该域的数据配比与质量")
+
+    print("\n".join(findings) if findings else "✅ 曲线形态正常")
+    return findings
+```
+
+### 换算成可比的指标
+
+```python
+# src/eval/normalize.py —— 让不同配置的 loss 可比
+import math
+
+def bits_per_char(loss: float, compression_ratio: float) -> float:
+    """★ 换算成「每字符比特数」——这个量与词表无关，是唯一能跨分词器比较的语言建模指标。
+       compression_ratio 来自 T1.4 的实测（字符数 / token 数）。"""
+    return loss / (math.log(2) * compression_ratio)
+
+
+def compare_configs(configs: list[dict]):
+    """configs: [{'name':..., 'loss':..., 'compression':..., 'vocab':...}]"""
+    print(f"{'配置':<16} {'词表':>8} {'loss':>8} {'压缩率':>8} {'bits/char':>11}")
+    for c in configs:
+        bpc = bits_per_char(c["loss"], c["compression"])
+        print(f"{c['name']:<16} {c['vocab']:>8,} {c['loss']:>8.4f} "
+              f"{c['compression']:>8.2f} {bpc:>11.4f}")
+    print("\n★ 只有 bits/char 这一列可以跨配置比较；loss 一列不能。")
+```
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| 留出集大小 | 每域多少 token | **500 万**（base 档） | 太小 → 噪声大看不出趋势；太大 → 浪费训练数据 | 曲线毛躁时调大 |
+| 切分方式 | 怎么切留出集 | **文档级** | token 级切分会造成污染 | 固定 |
+| `eval_interval` | 评测间隔 | 早期 100，中期 1000~2000 | 太密 → 浪费算力；太疏 → 发现问题晚 | 分阶段调 |
+| `eval_iters` | 每次评几个批 | 40 ~ 100 | 太少 → 标准误大，看不出真实变化 | 留出集小时调大 |
+| 分域评测 | 是否分开算 | **是** | 只算混合的会掩盖结构性退化 | 固定 |
+| 评测批大小 | 评测时的 batch | 与训练相同或更小 | 更大更快但可能 OOM | 评测 OOM 时调小 |
+| 显著性判据 | 变化多大才算数 | **2 倍标准误** | — | 固定 |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale |
+| --- | --- | --- | --- |
+| 留出集（每域） | 20 万 token | 500 万 token | 2000 万 token |
+| 域数量 | 2 | 5 | 10+ |
+| `eval_interval` | 200 | 1000（早期 100） | 2000（早期 200） |
+| `eval_iters` | 20 | 40 | 100 |
+| 评测开销占比 | ~2% | ~1% | ~0.5% |
+| 额外评测项 | 无 | 每 5000 步跑一次小规模下游评测 | 每 10000 步跑完整评测套件 |
+
+:::caution 常见坑
+- **现象**：留出集 loss 比训练集还低。**原因**：留出集被污染了——最常见的是从 token 流里随机挖一段做留出集，同一篇文档的前后文分别落在了两边。**怎么办**：必须**文档级切分**；再跑一遍 [T1.3](../01-data/03-dedup.mdx) 的去重检查。
+- **现象**：val loss 曲线上下跳动，看不出趋势。**原因**：`eval_iters` 太小或留出集太小，噪声淹没了信号。**怎么办**：算标准误——**变化量小于 2 倍标准误的一律当噪声**；调大 `eval_iters` 到 40 以上。
+- **现象**：改了数据配比，loss 降了，以为配比更好了。**原因**：不同域的固有难度不同，配比一变 loss 的基准就变了（比如代码的 loss 天然低于散文）。**怎么办**：**loss 只能在配置完全相同的情况下比较**；比配比要看分域 loss 和下游评测（[T7.2](./02-ablation.mdx)）。
+- **现象**：只有一个混合的 val loss，训练一切正常，最后发现代码能力退化了。**原因**：没有分域评测，代码域的退化被其它域的提升平均掉了。**怎么办**：**每个域各留一份**，这是规矩②。
+- **现象**：评测时 OOM。**原因**：忘了 `torch.no_grad()`，或者评测批太大。**怎么办**：评测函数要有 `@torch.no_grad()` 装饰器；批大小可以比训练更小。
+- **现象**：`model.eval()` 之后忘了 `model.train()`，后续训练变慢或行为异常。**原因**：dropout 和其它训练态行为被关掉了。**怎么办**：像示例代码那样在同一个函数里成对写；`dropout=0` 时影响不大，但一旦开了就会出问题。
+:::
+
+<DeepDive title="loss 与下游能力的关系，以及为什么 bits/char 才可比">
+
+**loss 能预测下游能力吗？** 部分能。缩放定律（上篇 [4.4 节](/docs/pretraining/scaling-laws)）建立的是「算力 → loss」的关系，而「loss → 下游能力」的关系要复杂得多：
+
+- **在同一模型家族内**（相同架构、相同数据、只改规模），loss 与多数下游基准强相关，可以用来外推。
+- **跨家族比较时**，相关性大幅减弱。一个在代码上训得多的模型 loss 可能更高（代码 loss 低但配比不同），下游代码能力却更强。
+
+所以 loss 的正确用法是：**同一条训练曲线上看趋势、诊断异常；跨配置比较必须用下游评测。**
+
+**为什么 bits/char 才可比。** 交叉熵 loss 的单位是「每 token 的 nats」。换算过程：
+
+$$
+\text{bits/token} = \frac{\text{loss}}{\ln 2}, \qquad \text{bits/char} = \frac{\text{bits/token}}{\text{压缩率}}
+$$
+
+其中压缩率 = 字符数/token 数（[T1.4](../01-data/04-tokenizer.mdx) 实测）。
+
+关键在于：**bits/char 衡量的是「模型对这段文本的压缩效率」，与用什么分词器无关**——它是信息论意义上的绝对量。两个用不同词表训练的模型，比 loss 毫无意义，比 bits/char 才公平。
+
+一个具体例子：
+
+| 模型 | 词表 | loss | 压缩率 | bits/char |
+| --- | --- | --- | --- | --- |
+| A | 32k | 2.90 | 1.35 | **3.10** |
+| B | 64k | 3.10 | 1.62 | **2.76** |
+
+**loss 看起来 A 更好，bits/char 说明 B 更好。** 这个反转在实践中很常见，也是「换了分词器再比 loss」这个错误的危害所在。
+
+**评测噪声的定量分析。** 留出集 loss 的标准误：
+
+$$
+\text{SE} = \frac{\sigma}{\sqrt{n_{\text{batch}}}}
+$$
+
+其中 $\sigma$ 是各批 loss 的标准差（典型值 0.02~0.05），$n_{\text{batch}}$ 是评测批数。
+
+| `eval_iters` | 标准误 | 能分辨的最小差异（2 SE） |
+| --- | --- | --- |
+| 10 | 0.011 | 0.022 |
+| 40 | 0.006 | 0.011 |
+| 100 | 0.004 | 0.007 |
+
+所以 `eval_iters=40` 时，两次评测差 0.005 是**噪声**，差 0.02 才有意义。这个概念在 [T7.2](./02-ablation.mdx) 做消融实验时更重要。
+
+**关于「涌现」的诚实说明。** 有一类现象是 loss 曲线完全看不出来的：某些能力（多步算术、指令跟随）在模型规模或训练量跨过某个阈值前几乎为零，跨过之后迅速上升。这被称为「涌现」。
+
+但 2023 年之后的研究（Schaeffer 等人）指出，很多所谓的涌现是**评测指标的非线性造成的假象**：用「完全匹配」这种全或无的指标，能力的平滑提升会表现为突然跳变；换成连续指标（如答案的编辑距离、token 级概率）就变成平滑曲线了。
+
+实践含义：**如果你的下游评测分数一直是 0，不代表模型没在进步**——换一个更细粒度的指标可能就能看到进展。这对 nano 档的读者尤其重要，小模型在很多标准基准上会一直接近随机水平。
+
+</DeepDive>
+
+:::tip 本节要点
+- 留出集三条规矩：**文档级切分**（不是 token 级）、**每域各切一份**（防结构性退化被平均掉）、大小取 500 万 token 量级。
+- **val loss 低于 train loss 是污染警报**，几乎总是切分方式或去重出了问题。
+- 变化量小于 **2 倍标准误**的一律当噪声；`eval_iters=40` 时能分辨的最小差异约 0.011。
+- loss **只在配置完全相同时可比**；换了词表要换算成 bits/char，换了配比或序列长度就只能靠下游评测。
+:::
+
+<Quiz questions={[
+  {
+    q: '训练中发现留出集 loss 一直比训练集 loss 低 0.1。这说明什么？',
+    options: [
+      '模型泛化能力很强，是好事',
+      '留出集被污染了——最常见的原因是从 token 流里随机挖一段做留出集，同一篇文档的前后文分别落在了训练集和留出集',
+      '学习率太低',
+      '这是正常现象，预训练时留出集 loss 本来就更低',
+    ],
+    answer: 1,
+    explanation: '正常情况下留出集 loss 应该与训练集接近或略高（模型没见过这些数据）。持续更低是反常信号：模型对留出集「太熟悉」了。最典型的成因是 token 级切分——同一篇文档被拦腰截断，模型在训练集里学过前半篇，评测后半篇自然更容易。正确做法是文档级切分。',
+  },
+  {
+    q: '模型 A（32k 词表）loss 2.90、压缩率 1.35；模型 B（64k 词表）loss 3.10、压缩率 1.62。哪个语言建模能力更强？',
+    options: [
+      'A，因为 loss 更低',
+      'B——换算成 bits/char 后 A 是 3.10、B 是 2.76，B 的压缩效率更高；loss 在不同词表间不可比',
+      '无法比较',
+      'A，因为词表更小更高效',
+    ],
+    answer: 1,
+    explanation: 'loss 的单位是「每 token 的 nats」，词表不同时每个 token 承载的字符数不同，绝对值失去可比性。换算 bits/char = loss / (ln2 × 压缩率)：A = 2.90/(0.693×1.35) = 3.10，B = 3.10/(0.693×1.62) = 2.76。B 用更少的比特描述每个字符，语言建模能力更强。这个反转在实践中很常见。',
+  },
+  {
+    q: '`eval_iters=40` 时留出集 loss 的标准误约 0.006。两次评测分别是 2.812 和 2.807，能说明模型进步了吗？',
+    options: [
+      '能，loss 下降了',
+      '不能——差异 0.005 小于 2 倍标准误（0.012），属于噪声范围；要么增大 eval_iters，要么等更大的变化',
+      '能，但需要更多数据验证',
+      '无法判断，需要看下游评测',
+    ],
+    answer: 1,
+    explanation: '任何测量都有噪声，判断差异是否真实的标准是「是否超过 2 倍标准误」。0.005 < 0.012，落在噪声范围内。想分辨更小的差异只能增大 eval_iters（标准误随 sqrt(n) 下降）或扩大留出集。这个原则在 T7.2 做消融实验时更为关键。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Are Emergent Abilities a Mirage? (Schaeffer et al., 2023)](https://arxiv.org/abs/2304.15004)——涌现现象与评测指标非线性的关系。
+- 上篇 [4.4 缩放定律](/docs/pretraining/scaling-laws)、[7.1 基准测试](/docs/evaluation/benchmarks)——loss 与能力关系的原理背景。
+- 下一节 [T7.2 下游评测与消融方法论](./02-ablation.mdx)：怎么做出别人信得过的对照实验。

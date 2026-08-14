@@ -1,0 +1,400 @@
+---
+sidebar_position: 1
+title: T2.1 从零手写一个 GPT
+description: 200 行写出一个能训能推的 GPT——config、注意力、FFN、堆叠、初始化，每一行都要看懂。
+---
+
+# T2.1 从零手写一个 GPT
+
+上篇[第 3 章](/docs/transformer)讲清了 Transformer 的每个零件是干什么的。这一节把它们焊起来，写成一个**你自己的 `model.py`**。
+
+为什么不直接用现成的？因为后面几乎每一节都要改它：T2.2 换四个组件、T3.5 换注意力实现、T4.2 切开做并行、T5.2 改 RoPE 参数。**用别人的模型，你只能改超参；用自己的模型，你能改任何东西。**
+
+这 200 行是整条流水线里唯一建议你**跟着敲一遍**的代码。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 定 Config<br/>所有形状参数一处定义"] --> B["2. 写注意力<br/>QKV + 因果遮罩"]
+    B --> C["3. 写前馈层<br/>升维-激活-降维"]
+    C --> D["4. 组装 Block<br/>Pre-Norm + 残差"]
+    D --> E["5. 堆叠成 GPT<br/>嵌入 + N 层 + 输出头"]
+    E --> F["6. 初始化<br/>std + 残差缩放"]
+    F --> G["7. 三项验收<br/>形状/过拟合/生成"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 把所有超参集中到一个 dataclass | `GPTConfig` |
+| 2 | 实现带因果遮罩的多头自注意力 | `CausalSelfAttention` |
+| 3 | 实现两层前馈网络 | `MLP` |
+| 4 | Pre-Norm + 两条残差 | `Block` |
+| 5 | 嵌入、层堆叠、最终归一化、输出投影 | `GPT` |
+| 6 | 正确的权重初始化 | `_init_weights` |
+| 7 | 验证：形状对、能过拟合、能生成 | 三项检查通过 |
+
+## 🧭 方法论
+
+### 先跑通，再优化
+
+新手最常见的失败模式是一次性写完 300 行然后 debug 三天。正确的做法是**每加一个组件就跑一次**：
+
+1. 先写一个只有嵌入层和输出层的「模型」（没有 Transformer 块），确认形状对、loss 能算。
+2. 加 1 个 Block，确认能训、loss 会降。
+3. 堆到 N 层，确认还能训。
+4. 再加优化（flash attention、编译）。
+
+每一步都用同一个验收标准：**能不能把一个 batch 过拟合到 loss 接近 0**。这是本节最重要的调试技巧，下面会详细说。
+
+### 三项验收，缺一不可
+
+| 检查 | 怎么做 | 通不过说明什么 |
+| --- | --- | --- |
+| ① 形状 | 随机输入过一遍，看输出 shape 是否为 `(B, T, vocab)` | 维度算错了 |
+| ② **过拟合单批** | 拿 1 个 batch 反复训 200 步，loss 应降到 0.1 以下 | **模型有 bug**——梯度断了、遮罩错了、标签错位 |
+| ③ 生成 | 用未训练的模型生成 20 个 token，应是乱码但不报错 | 推理路径有问题（KV 处理、位置索引） |
+
+**第 ② 项是核心。** 一个正确实现的模型，一定能把单个 batch 背下来（这正是<Term id="overfitting">过拟合</Term>）。如果背不下来，问题一定在模型或训练代码里，跟数据、学习率、超参都无关。**不要在这一项通过之前开始正式训练。**
+
+### Pre-Norm 还是 Post-Norm
+
+原始 Transformer（2017）把归一化放在残差之后（Post-Norm），现代模型一律放在残差分支的入口（Pre-Norm）：
+
+```
+Post-Norm:  x = LayerNorm(x + Attn(x))       # 2017 年的做法
+Pre-Norm:   x = x + Attn(LayerNorm(x))       # 2026 年的标配
+```
+
+原因很实在：Pre-Norm 让残差通路上没有任何归一化，梯度可以从最后一层直通第一层——上篇 [3.4 节](/docs/transformer/residual-layernorm)说的「直达电梯」。Post-Norm 的深层模型需要很长的 warmup 才训得稳，Pre-Norm 基本不挑。
+
+**判断规则：新项目一律 Pre-Norm，不要犹豫。**
+
+## 💻 核心代码
+
+流程第 1 步，配置。**所有形状参数只在这里出现一次**：
+
+```python
+# src/model.py —— 一个能训能推的最小 GPT
+from dataclasses import dataclass
+import math
+import torch
+import torch.nn as nn
+from torch.nn import functional as F
+
+@dataclass
+class GPTConfig:
+    vocab_size: int = 64000     # 来自 T1.4，定了就不能改
+    n_layer: int = 24
+    n_head: int = 14
+    d_model: int = 896          # 必须能被 n_head 整除
+    block_size: int = 2048      # 最大序列长度
+    dropout: float = 0.0        # 预训练数据量足够时设 0；微调时可开到 0.05~0.1
+    bias: bool = False          # 现代模型普遍去掉 Linear 的 bias，省参数且不掉点
+    tie_embeddings: bool = True # 输入嵌入与输出头共用权重（见 T1.4）
+
+    def __post_init__(self):
+        assert self.d_model % self.n_head == 0, "d_model 必须能被 n_head 整除"
+        self.head_dim = self.d_model // self.n_head
+```
+
+流程第 2 步，注意力。**这是全模型唯一有「记忆」跨位置流动的地方**：
+
+```python
+class CausalSelfAttention(nn.Module):
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.cfg = cfg
+        # 一次算出 Q、K、V：合成一个大矩阵乘比三次小的快
+        self.qkv = nn.Linear(cfg.d_model, 3 * cfg.d_model, bias=cfg.bias)
+        self.proj = nn.Linear(cfg.d_model, cfg.d_model, bias=cfg.bias)
+        self.attn_dropout = cfg.dropout
+        self.resid_drop = nn.Dropout(cfg.dropout)
+
+    def forward(self, x):
+        B, T, C = x.shape                      # 批 / 序列长 / 隐藏维
+        H, D = self.cfg.n_head, self.cfg.head_dim
+
+        q, k, v = self.qkv(x).split(C, dim=2)
+        # (B, T, C) → (B, H, T, D)：把「头」这一维提到前面，让每个头独立做注意力
+        q = q.view(B, T, H, D).transpose(1, 2)
+        k = k.view(B, T, H, D).transpose(1, 2)
+        v = v.view(B, T, H, D).transpose(1, 2)
+
+        # PyTorch 2.x 内建：自动选 FlashAttention 等高效实现（见 T3.5）
+        # is_causal=True 就是「不许偷看未来」的因果遮罩
+        y = F.scaled_dot_product_attention(
+            q, k, v,
+            dropout_p=self.attn_dropout if self.training else 0.0,
+            is_causal=True,
+        )
+
+        y = y.transpose(1, 2).contiguous().view(B, T, C)   # 各头拼回去
+        return self.resid_drop(self.proj(y))
+```
+
+流程第 3、4 步，前馈层与 Block：
+
+```python
+class MLP(nn.Module):
+    """升维 4 倍 → 激活 → 降回来。Transformer 的参数大头在这里。"""
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        hidden = 4 * cfg.d_model
+        self.fc = nn.Linear(cfg.d_model, hidden, bias=cfg.bias)
+        self.proj = nn.Linear(hidden, cfg.d_model, bias=cfg.bias)
+        self.drop = nn.Dropout(cfg.dropout)
+
+    def forward(self, x):
+        return self.drop(self.proj(F.gelu(self.fc(x), approximate="tanh")))
+
+
+class Block(nn.Module):
+    """Pre-Norm：归一化放在残差分支入口，主干上什么都不放。"""
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.ln1 = nn.LayerNorm(cfg.d_model, bias=cfg.bias)
+        self.attn = CausalSelfAttention(cfg)
+        self.ln2 = nn.LayerNorm(cfg.d_model, bias=cfg.bias)
+        self.mlp = MLP(cfg)
+
+    def forward(self, x):
+        x = x + self.attn(self.ln1(x))     # 残差通路始终畅通
+        x = x + self.mlp(self.ln2(x))
+        return x
+```
+
+流程第 5、6 步，整机组装与初始化：
+
+```python
+class GPT(nn.Module):
+    def __init__(self, cfg: GPTConfig):
+        super().__init__()
+        self.cfg = cfg
+        self.wte = nn.Embedding(cfg.vocab_size, cfg.d_model)   # token 嵌入
+        self.wpe = nn.Embedding(cfg.block_size, cfg.d_model)   # 位置嵌入（T2.2 换成 RoPE）
+        self.drop = nn.Dropout(cfg.dropout)
+        self.blocks = nn.ModuleList([Block(cfg) for _ in range(cfg.n_layer)])
+        self.ln_f = nn.LayerNorm(cfg.d_model, bias=cfg.bias)
+        self.head = nn.Linear(cfg.d_model, cfg.vocab_size, bias=False)
+
+        if cfg.tie_embeddings:
+            self.head.weight = self.wte.weight     # 权重绑定，省一份 V×d 参数
+
+        self.apply(self._init_weights)
+        # 残差分支的输出投影按层数缩放：不做的话，深层模型的激活会越叠越大
+        for name, p in self.named_parameters():
+            if name.endswith("proj.weight"):
+                nn.init.normal_(p, mean=0.0, std=0.02 / math.sqrt(2 * cfg.n_layer))
+
+    def _init_weights(self, m):
+        if isinstance(m, nn.Linear):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+            if m.bias is not None:
+                nn.init.zeros_(m.bias)
+        elif isinstance(m, nn.Embedding):
+            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+
+    def forward(self, idx, targets=None):
+        B, T = idx.shape
+        assert T <= self.cfg.block_size, f"序列长 {T} 超过 block_size"
+        pos = torch.arange(T, device=idx.device)
+
+        x = self.drop(self.wte(idx) + self.wpe(pos))
+        for blk in self.blocks:
+            x = blk(x)
+        x = self.ln_f(x)
+
+        if targets is not None:
+            logits = self.head(x)
+            # 关键的错位：用第 t 个位置的输出预测第 t+1 个 token
+            loss = F.cross_entropy(
+                logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-100
+            )
+            return logits, loss
+        # 推理时只需要最后一个位置的 logits，别浪费算力算全部
+        return self.head(x[:, [-1], :]), None
+
+    def num_params(self, non_embedding=True):
+        n = sum(p.numel() for p in self.parameters())
+        if non_embedding:
+            n -= self.wpe.weight.numel()
+            if not self.cfg.tie_embeddings:
+                n -= self.wte.weight.numel()
+        return n
+
+    @torch.no_grad()
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None):
+        for _ in range(max_new_tokens):
+            ctx = idx[:, -self.cfg.block_size:]        # 超长就截断
+            logits, _ = self(ctx)
+            logits = logits[:, -1, :] / max(temperature, 1e-5)
+            if top_k is not None:
+                v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
+                logits[logits < v[:, [-1]]] = -float("inf")
+            idx = torch.cat([idx, torch.multinomial(F.softmax(logits, -1), 1)], dim=1)
+        return idx
+```
+
+流程第 7 步，三项验收。**这段代码值得单独存成 `tests/test_model.py`**：
+
+```python
+# tests/test_model.py —— 开训之前必须全绿
+import torch
+from src.model import GPT, GPTConfig
+
+def test_shapes():
+    cfg = GPTConfig(vocab_size=1000, n_layer=2, n_head=4, d_model=128, block_size=64)
+    m = GPT(cfg)
+    x = torch.randint(0, 1000, (2, 32))
+    logits, loss = m(x, targets=x)
+    assert logits.shape == (2, 32, 1000), logits.shape
+    assert loss.item() > 0
+    print(f"① 形状 OK | 参数量 {m.num_params()/1e6:.2f}M | 初始 loss {loss.item():.3f}")
+    # 初始 loss 应该接近 ln(vocab_size)=6.9——不接近说明初始化有问题
+
+def test_overfit_one_batch():
+    """最重要的一项：模型必须能把一个 batch 背下来"""
+    torch.manual_seed(0)
+    cfg = GPTConfig(vocab_size=100, n_layer=2, n_head=4, d_model=128, block_size=32)
+    m = GPT(cfg).cuda()
+    x = torch.randint(0, 100, (4, 32)).cuda()
+    opt = torch.optim.AdamW(m.parameters(), lr=3e-4)
+    for i in range(300):
+        _, loss = m(x, targets=x)
+        opt.zero_grad(set_to_none=True); loss.backward(); opt.step()
+    assert loss.item() < 0.1, f"背不下来，模型有 bug！最终 loss={loss.item():.3f}"
+    print(f"② 过拟合单批 OK | 最终 loss {loss.item():.4f}")
+
+def test_generate():
+    cfg = GPTConfig(vocab_size=100, n_layer=2, n_head=4, d_model=128, block_size=32)
+    m = GPT(cfg)
+    out = m.generate(torch.zeros(1, 1, dtype=torch.long), max_new_tokens=20)
+    assert out.shape == (1, 21)
+    print("③ 生成 OK")
+```
+
+<TransformerFlow />
+
+用这个实验对照上面的代码：图中的每个方框都能在 `Block.forward` 里找到对应的一行。特别注意残差箭头——它对应 `x = x + self.attn(...)` 里的那个加号，而不是任何一个模块。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `n_layer` | 层数（深度） | 8 ~ 80 | 调大 → 表达力强但更难训、更慢；太深会有梯度问题 | 定模型规模时（见 T2.3） |
+| `d_model` | 隐藏维度（宽度） | 384 ~ 8192 | 参数量约与它平方成正比 | 同上 |
+| `n_head` | 注意力头数 | `d_model / 64` 或 `/128` | 头数多而每头维度小 → 表达细但每头信息少 | **保持 `head_dim` 在 64~128** |
+| `block_size` | 最大序列长度 | 1024 ~ 8192 | 调大 → 激活显存和注意力开销涨（平方） | 长上下文见 T5.2 |
+| `dropout` | 随机失活比例 | 预训练 **0.0** | 数据够多时 dropout 只会拖慢收敛 | 微调小数据集时开 0.05~0.1 |
+| `bias` | Linear 是否带偏置 | `False` | 开启多一点参数，实测几乎没有收益 | 复现老模型时才开 |
+| `tie_embeddings` | 输入输出共享嵌入 | 小模型 `True` | 关掉多 `V×d` 参数，大模型上略有提升 | 嵌入占比超 15% 就开 |
+| 初始化 `std` | 权重初始分布宽度 | 0.02 | 调大 → 初始 loss 高、可能不稳；调小 → 收敛慢 | 几乎不用动 |
+| 残差缩放 | 输出投影的额外缩放 | `0.02/sqrt(2·n_layer)` | **不做的话深层模型激活会爆炸** | 必须做 |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale（7B 参考） |
+| --- | --- | --- | --- |
+| `n_layer` | 8 | 24 | 32 |
+| `d_model` | 384 | 896 | 4096 |
+| `n_head` | 6（head_dim 64） | 14（head_dim 64） | 32（head_dim 128） |
+| `block_size` | 512 | 2048 | 4096 |
+| `dropout` | 0.0 | 0.0 | 0.0 |
+| `tie_embeddings` | `True` | `True` | `False` |
+| 参数量 | ~50M | ~505M | ~7B |
+| 单批过拟合耗时 | 10 秒 | 1 分钟 | 需要多卡 |
+
+:::caution 常见坑
+- **现象**：初始 loss 不是约 `ln(vocab_size)`（64000 词表下约 11.07），而是 20 或者 3。**原因**：初始化有问题，或者输出层权重没被正确初始化。**怎么办**：未训练的模型应该对所有 token 均匀预测，loss 正好是 `ln(V)`。偏离说明初始化错了——这是一个极灵敏的检查项，**每次改模型都跑一遍**。
+- **现象**：单批过拟合训不到 0.1。**原因**：几乎肯定是模型 bug。最常见的三个：因果遮罩方向反了（能看到未来则 loss 会降得异常快）、标签没有错位、某个模块的梯度被 `detach` 断了。**怎么办**：逐层二分排查——先只留 1 层看能不能过拟合。
+- **现象**：训到几千步后 loss 突然变 NaN，层数越多越早。**原因**：忘了残差分支的初始化缩放。**怎么办**：加上 `std = 0.02/sqrt(2*n_layer)`。原理是每层残差往主干上加一次，`n_layer` 层之后方差累积到 `n_layer` 倍，必须在初始化时提前除掉。
+- **现象**：`d_model` 不能被 `n_head` 整除，`view` 报形状错误。**原因**：随手改了超参。**怎么办**：`__post_init__` 里的 assert 就是干这个的——**配置类里的断言比注释有用一百倍**。
+- **现象**：推理时显存暴涨。**原因**：`forward` 在推理路径上算了全部位置的 logits。`(B, T, 64000)` 在 `T=2048` 时是 1 亿多个数。**怎么办**：代码里的 `x[:, [-1], :]` 就是解法——推理只需要最后一个位置。
+:::
+
+<DeepDive title="初始化缩放的推导，以及为什么 dropout 在预训练里设 0">
+
+**残差缩放为什么是 $1/\sqrt{2L}$。** 考虑 Pre-Norm 结构，第 $\ell$ 层的输出是
+
+$$
+x_{\ell} = x_{\ell-1} + f_\ell(\text{LN}(x_{\ell-1}))
+$$
+
+假设各层的贡献 $f_\ell$ 近似独立且方差为 $\sigma^2$，那么经过 $L$ 层之后主干的方差是 $L\sigma^2$——**随深度线性累积**。24 层就意味着最后一层的激活尺度是第一层的约 5 倍，48 层是 7 倍。这会让 `ln_f` 之后的 logits 尺度失控，训练早期极易发散。
+
+解决办法是让每层的贡献方差缩小到 $\sigma^2/L$，即初始化标准差乘以 $1/\sqrt{L}$。每个 Block 有两个残差分支（注意力和 MLP 各一个），所以是 $1/\sqrt{2L}$。这就是 GPT-2（2019）以来的标准做法，代码里那一行
+
+```python
+nn.init.normal_(p, std=0.02 / math.sqrt(2 * cfg.n_layer))
+```
+
+看起来像魔法数字，其实是这个推导的结果。
+
+**为什么初始 loss 应该是 $\ln V$。** 未训练的模型对 $V$ 个 token 的预测接近均匀分布，每个概率 $1/V$，交叉熵就是 $-\ln(1/V) = \ln V$。$V = 64000$ 时约 11.07。这个检查极其灵敏：
+
+- 初始 loss **远高于** $\ln V$ → 初始化尺度太大，logits 已经有强烈但错误的偏好。
+- 初始 loss **远低于** $\ln V$ → 更可疑，说明模型在还没学习时就「知道」答案，通常是标签泄漏（因果遮罩错了）。
+
+**为什么预训练把 dropout 设成 0。** dropout 是防过拟合的手段，而预训练的处境是**数据远多于参数**——每条数据只看一两遍，根本没机会过拟合。此时 dropout 只有坏处：增加梯度噪声、拖慢收敛、浪费算力（被丢弃的神经元白算了）。
+
+判断规则：
+
+- 数据量 / 参数量 大于约 20（本课是 30B/0.5B = 60）→ `dropout = 0`。
+- 微调时数据只有几千条 → 开 0.05~0.1。
+
+**关于 `bias=False`。** 现代模型普遍去掉 Linear 层的偏置项，理由有二：一是紧跟在 LayerNorm/RMSNorm 之后的 Linear，其偏置的作用会被下一层的归一化部分抵消；二是省下的参数虽然不多（约 `2 × n_layer × d_model`），但去掉后实测不掉点，还能简化张量并行的实现（[T4.2](../04-scaling/02-3d-parallel.mdx)）。
+
+**关于 `F.scaled_dot_product_attention`。** 这个函数是 PyTorch 2.0 引入的，它会在运行时自动选择最优后端：FlashAttention（省显存、快）、memory-efficient attention、或朴素实现。手写朴素注意力需要显式构造 `(B, H, T, T)` 的注意力矩阵，`T=2048` 时单是这个矩阵每层就要几个 GB。**用它不只是图快，是长序列训练的必要条件**——详见 [T3.5](../03-pretrain-loop/05-memory-speed.mdx)。
+
+</DeepDive>
+
+:::tip 本节要点
+- **过拟合单个 batch 是最重要的调试手段**：正确的模型一定能把一个 batch 训到 loss 小于 0.1，做不到就是模型有 bug，跟数据和超参无关。
+- 未训练模型的初始 loss 必须接近 `ln(vocab_size)`；偏高说明初始化尺度不对，偏低说明标签泄漏（遮罩错了）。
+- 残差分支的输出投影要按 `0.02/sqrt(2·n_layer)` 缩放，否则深层模型的激活会随层数线性累积并发散。
+- 预训练时 `dropout=0`、`bias=False`、Pre-Norm、用 `F.scaled_dot_product_attention`——这四条是 2026 年的默认选择。
+:::
+
+<Quiz questions={[
+  {
+    q: '你的模型在单个 batch 上反复训 300 步，loss 只降到 2.5 降不下去了。最该怀疑什么？',
+    options: [
+      '学习率太小，应该调大',
+      '数据质量有问题，需要重新清洗',
+      '模型实现有 bug——正确的模型一定能把单个 batch 背下来；常见原因是因果遮罩方向错、标签没错位、某处梯度被断开',
+      '模型太小，需要加层',
+    ],
+    answer: 2,
+    explanation: '过拟合单个 batch 是模型正确性的判定实验：只要梯度通路完整、标签对齐正确，任何规模的模型都能把 4×32 个 token 背下来。训不到接近 0 说明有结构性 bug。数据、超参在这个实验里都不是变量（只有一个固定 batch），模型大小也不是原因（2 层就够背下一个 batch）。',
+  },
+  {
+    q: '为什么残差分支的输出投影要用 `0.02/sqrt(2*n_layer)` 初始化？',
+    options: [
+      '为了让参数量更少',
+      '因为 Pre-Norm 下每层往主干加一次贡献，L 层后方差累积到 L 倍；每个 Block 有两个残差分支，所以要提前除以 sqrt(2L) 抵消',
+      '这是经验公式，没有原理',
+      '为了让初始 loss 更低',
+    ],
+    answer: 1,
+    explanation: '残差主干上没有归一化，每层的贡献直接相加，方差随深度线性累积。24 层意味着最后的激活尺度是第一层的约 5 倍，容易在训练早期发散。除以 sqrt(2L) 正好抵消这个累积（2 是因为每个 Block 有注意力和 MLP 两条残差分支）。它不影响参数量，也不是为了降初始 loss。',
+  },
+  {
+    q: '预训练时 `dropout` 设成 0.0 的原因是？',
+    options: [
+      'dropout 在 Transformer 上无效',
+      '预训练的数据量远大于参数量，每条数据只看一两遍，本来就不会过拟合；此时 dropout 只会增加梯度噪声、拖慢收敛',
+      '为了节省显存',
+      '因为 Pre-Norm 结构与 dropout 不兼容',
+    ],
+    answer: 1,
+    explanation: 'dropout 是对抗过拟合的工具，而预训练的处境恰恰是数据远多于参数（本课 30B token 对 0.5B 参数，比值 60），根本没有过拟合的机会。此时它只有副作用。判断规则是数据/参数比大于约 20 就设 0；微调小数据集时才开 0.05~0.1。',
+  },
+]} />
+
+## 延伸阅读
+
+- [Attention Is All You Need (Vaswani et al., 2017)](https://arxiv.org/abs/1706.03762)——Transformer 原始论文。
+- [nanoGPT (Karpathy)](https://github.com/karpathy/nanoGPT)——本节代码结构的直接来源，值得完整读一遍。
+- 上篇 [3.5 组装一个 GPT](/docs/transformer/gpt-assembly)、[3.4 残差与层归一化](/docs/transformer/residual-layernorm)——本节的原理背景。
+- 下一节 [T2.2 现代改装件](./02-modern-parts.mdx)：把 2017 年的零件换成 2026 年的。

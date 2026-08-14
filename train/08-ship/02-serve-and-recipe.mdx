@@ -1,0 +1,443 @@
+---
+sidebar_position: 2
+title: T8.2 部署自测与全流程总配方
+description: vLLM 启动参数、压测方法、上线前自检清单，以及把全课 31 节压成一页的总配方表。
+---
+
+# T8.2 部署自测与全流程总配方
+
+模型导出好了。最后一步：**起一个服务，确认它真的能用**，然后把整条流水线的所有决定写成一份别人能照做的配方。
+
+这一节是全课的收尾，也是最该收藏的一节——**下面那张总配方表把前面 30 节的关键参数压成了一页。**
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 起 vLLM 服务<br/>算好显存参数"] --> B["2. 冒烟测试<br/>能不能正常对话"]
+    B --> C["3. 格式一致性<br/>模板渲染对不对"]
+    C --> D["4. 压测<br/>吞吐 / 延迟 / 并发"]
+    D --> E["5. 回归评测<br/>服务侧分数 == 离线分数？"]
+    E --> F["6. 上线自检清单<br/>12 项"]
+    F --> G["7. 写 RECIPE.md<br/>让别人能复现"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 按显存算出启动参数 | 服务进程 |
+| 2 | 发几个请求确认基本可用 | 冒烟结果 |
+| 3 | 对比服务端与本地的渲染结果 | 一致性确认 |
+| 4 | 测吞吐、首字延迟、最大并发 | 性能报告 |
+| 5 | 通过 API 重跑 [T7.2](../07-eval/02-ablation.mdx) 的评测 | 回归确认 |
+| 6 | 逐项过一遍上线检查 | 检查表 |
+| 7 | 汇总全流程配方 | `RECIPE.md` |
+
+## 🧭 方法论
+
+### 显存怎么分配
+
+vLLM 启动时会预留一大块显存给 <Term id="kv-cache">KV 缓存</Term>。分配逻辑：
+
+```
+可用显存 = 总显存 × gpu_memory_utilization
+KV 缓存  = 可用显存 − 模型权重 − 激活与临时缓冲
+最大并发 ≈ KV 缓存 / (每序列 KV 大小 × 平均序列长)
+```
+
+其中每序列每 token 的 KV 大小（[T2.2](../02-model/02-modern-parts.mdx) 算过）：
+
+```
+2 × n_layer × n_kv_head × head_dim × 2 字节
+```
+
+本课 base 档（24 层、2 组 KV、head_dim 64、bf16）：**每 token 12 KB**。32k 上下文的单序列 KV 是 0.4 GB。
+
+判断规则：
+
+- **`gpu_memory_utilization` 设 0.85~0.92**。设 1.0 会因为碎片和临时缓冲 OOM。
+- **`max_model_len` 别贸然设成模型支持的最大值**——它决定了单序列的最坏 KV 占用，设太大会让并发数骤降。
+
+### 压测要看三个数
+
+| 指标 | 含义 | 什么场景在乎 |
+| --- | --- | --- |
+| **首字延迟（TTFT）** | 从请求到第一个字 | 聊天（用户感知） |
+| **每字延迟（TPOT）** | 后续每个字的间隔 | 聊天（阅读速度，通常 > 20 字/秒够用） |
+| **总吞吐** | 全服务每秒总 token | 批量任务（成本） |
+
+**延迟和吞吐是对立的**：增大批大小提高吞吐但拉长延迟。所以压测要在**目标并发下**测，而不是测极限值。
+
+### 上线前自检 12 项
+
+| # | 检查项 | 怎么查 |
+| --- | --- | --- |
+| 1 | 对话模板与训练一致 | 打印服务端渲染的 prompt，与训练代码比对 |
+| 2 | 停止条件正确 | 检查 `stop_token_ids` 含 `<\|im_end\|>` |
+| 3 | 最大长度合理 | `max_model_len` 与 `config.json` 一致 |
+| 4 | 采样参数有默认值 | `generation_config.json` |
+| 5 | 长输入不崩 | 发一个接近 `max_model_len` 的请求 |
+| 6 | 空输入/超长输入有兜底 | 发边界请求看是否优雅返回错误 |
+| 7 | 并发下不 OOM | 压测到目标并发的 1.5 倍 |
+| 8 | 服务侧评测 == 离线评测 | 通过 API 重跑评测套件 |
+| 9 | 安全拒答仍生效 | 跑一遍安全评测集 |
+| 10 | 流式输出正常 | 测 `stream=true` |
+| 11 | 有健康检查端点 | `/health` |
+| 12 | 日志与监控接好 | 请求量、延迟、错误率 |
+
+**第 8 项最容易被跳过，也最容易出问题**——离线评测用的是 `model.generate`，服务用的是 vLLM，两者的模板处理、停止条件、默认采样参数都可能不同。
+
+## 💻 核心代码
+
+### 起服务
+
+```bash
+# scripts/serve.sh —— vLLM 启动
+python -m vllm.entrypoints.openai.api_server \
+  --model ./miniqwen-0.5b-chat \
+  --served-model-name miniqwen-0.5b \
+  --dtype bfloat16 \
+  --max-model-len 32768 \
+  --gpu-memory-utilization 0.90 \
+  --max-num-seqs 256 \
+  --enable-prefix-caching \
+  --port 8000
+```
+
+```python
+# scripts/plan_serving.py —— 由显存反推服务参数
+def plan_serving(n_layer, n_kv_head, head_dim, n_params,
+                 gpu_mem_gb=40, util=0.90, avg_seq_len=2048, dtype_bytes=2):
+    """算清楚：模型占多少、KV 能放多少、最大并发是多少"""
+    weights = n_params * dtype_bytes / 2**30
+    kv_per_token_kb = 2 * n_layer * n_kv_head * head_dim * dtype_bytes / 1024
+
+    usable = gpu_mem_gb * util
+    kv_pool = usable - weights - 2.0                 # 留 2 GB 给激活和临时缓冲
+    max_concurrent = int(kv_pool * 2**20 / (kv_per_token_kb * avg_seq_len))
+
+    print(f"权重 {weights:.2f} GB | KV 池 {kv_pool:.2f} GB "
+          f"| 每 token KV {kv_per_token_kb:.1f} KB")
+    print(f"平均 {avg_seq_len} token 时最大并发约 {max_concurrent}")
+    print(f"建议 --max-num-seqs {min(max_concurrent, 256)}")
+    if kv_pool < 1.0:
+        print("🚨 KV 池不足 1GB——降低 max_model_len 或换更大显存的卡")
+    return max_concurrent
+
+# base 档：plan_serving(24, 2, 64, 0.5e9, gpu_mem_gb=24)
+# → 权重 0.93 GB | KV 池 18.7 GB | 每 token KV 12.0 KB | 并发约 800
+```
+
+### 冒烟 + 格式一致性
+
+```python
+# scripts/smoke_serve.py —— 服务侧冒烟与格式核对
+import requests, json
+
+BASE = "http://localhost:8000/v1"
+
+def smoke():
+    r = requests.post(f"{BASE}/chat/completions", json={
+        "model": "miniqwen-0.5b",
+        "messages": [{"role": "user", "content": "用一句话解释什么是梯度下降。"}],
+        "temperature": 0.7, "max_tokens": 200,
+    }, timeout=60).json()
+    text = r["choices"][0]["message"]["content"]
+    finish = r["choices"][0]["finish_reason"]
+    print(f"回答：{text[:120]}...")
+    print(f"结束原因：{finish}", end="  ")
+    # ★ finish_reason 应该是 "stop"（模型自己停的），不是 "length"（被截断）
+    print("✅" if finish == "stop" else "🚨 被长度截断，检查停止条件（自检项 2）")
+
+
+def check_template_consistency(tokenizer):
+    """★ 自检项 1：服务端渲染的 prompt 必须与训练时逐字节相同。
+       vLLM 有 /tokenize 端点可以直接看它拼出来的是什么。"""
+    msgs = [{"role": "user", "content": "你好"}]
+    local = tokenizer.apply_chat_template(msgs, tokenize=False,
+                                          add_generation_prompt=True)
+    r = requests.post(f"{BASE}/tokenize",
+                      json={"model": "miniqwen-0.5b", "messages": msgs}).json()
+    served = tokenizer.decode(r["tokens"])
+    print(f"本地: {local!r}")
+    print(f"服务: {served!r}")
+    assert local == served, "🚨 模板不一致！这会让线上效果明显差于离线评测"
+    print("✅ 模板一致")
+```
+
+### 压测
+
+```python
+# scripts/benchmark_serve.py —— 并发压测
+import asyncio, time, aiohttp, numpy as np
+
+async def one_request(session, prompt, max_tokens=256):
+    t0 = time.time(); ttft = None; n_tokens = 0
+    async with session.post(f"{BASE}/chat/completions", json={
+        "model": "miniqwen-0.5b",
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens, "stream": True,
+    }) as resp:
+        async for line in resp.content:
+            if line.startswith(b"data: ") and b"[DONE]" not in line:
+                if ttft is None:
+                    ttft = time.time() - t0        # ★ 首字延迟
+                n_tokens += 1
+    return dict(ttft=ttft, total=time.time() - t0, tokens=n_tokens)
+
+
+async def benchmark(prompts, concurrency=32):
+    """★ 在「目标并发」下测，而不是测极限——极限吞吐对应的延迟通常不可接受"""
+    sem = asyncio.Semaphore(concurrency)
+    async with aiohttp.ClientSession() as session:
+        async def bounded(p):
+            async with sem:
+                return await one_request(session, p)
+        t0 = time.time()
+        results = await asyncio.gather(*[bounded(p) for p in prompts])
+        wall = time.time() - t0
+
+    ttfts = [r["ttft"] for r in results]
+    tpots = [(r["total"] - r["ttft"]) / max(r["tokens"] - 1, 1) for r in results]
+    total_tokens = sum(r["tokens"] for r in results)
+
+    print(f"并发 {concurrency} | 请求 {len(prompts)}")
+    print(f"  首字延迟  p50 {np.percentile(ttfts,50)*1000:.0f}ms "
+          f"p95 {np.percentile(ttfts,95)*1000:.0f}ms")
+    print(f"  每字延迟  p50 {np.percentile(tpots,50)*1000:.1f}ms "
+          f"（{1/np.percentile(tpots,50):.0f} tok/s/请求）")
+    print(f"  总吞吐    {total_tokens/wall:.0f} tok/s")
+```
+
+### 服务侧回归评测
+
+```python
+# scripts/regression_eval.py —— ★ 自检项 8：最容易被跳过的一项
+def regression_eval(eval_suite, api_base=BASE):
+    """通过 API 重跑 T7.2 的评测套件，和离线分数对比。
+       差异超过 2 个百分点就说明服务配置与离线不一致。"""
+    def api_generate(prompt, **kw):
+        r = requests.post(f"{api_base}/chat/completions", json={
+            "model": "miniqwen-0.5b",
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": kw.get("temperature", 0.0),
+            "max_tokens": kw.get("max_new_tokens", 512),
+        }).json()
+        return r["choices"][0]["message"]["content"]
+
+    print(f"{'任务':<12} {'离线':>8} {'服务':>8} {'差异':>8}")
+    for name, (offline_score, run_fn) in eval_suite.items():
+        online = run_fn(api_generate)
+        d = online - offline_score
+        flag = "✅" if abs(d) < 0.02 else "🚨 检查模板/停止条件/采样参数"
+        print(f"{name:<12} {offline_score:>8.1%} {online:>8.1%} {d:>+8.1%} {flag}")
+```
+
+<KvCacheDemo />
+
+用这个实验理解上面显存公式的来源：看 KV 缓存怎么随生成长度线性增长。**服务端的最大并发，本质上就是「KV 池能同时装下几条这样的增长曲线」**——这也是 [T2.2](../02-model/02-modern-parts.mdx) 选 GQA 的收益兑现的地方。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `--gpu-memory-utilization` | 显存占用比例 | **0.85 ~ 0.92** | 设 1.0 会因碎片 OOM；设太低浪费 KV 池 | 与其它进程共卡时调低 |
+| `--max-model-len` | 单请求最大长度 | 按实际需求，**别贸然设最大** | 调大 → 单序列最坏 KV 占用大，并发骤降 | 长文场景才调大 |
+| `--max-num-seqs` | 最大并发序列数 | 128 ~ 256 | 调大 → 吞吐升、延迟涨 | 按 `plan_serving` 的结果定 |
+| `--enable-prefix-caching` | <Term id="prompt-caching">前缀缓存</Term> | **开** | 系统提示相同时能大幅省算力 | 几乎总该开 |
+| `--dtype` | 推理精度 | `bfloat16` | 量化版本用对应的 `--quantization` | — |
+| `--tensor-parallel-size` | 张量并行度 | 单卡装得下就 1 | 多卡切模型，延迟略降吞吐略升 | 模型装不下单卡时 |
+| `--swap-space` | CPU 交换空间 | 4 GB | 抢占式调度时用 | 并发波动大时 |
+| `temperature`（默认） | 采样温度 | 对话 0.7；判分 0.0 | 写进 `generation_config.json` | — |
+| `stop_token_ids` | 停止标记 | **必须含 `<\|im_end\|>`** | 缺了会一直生成到长度上限 | **必查** |
+
+**三档配方**：
+
+| | nano（本地 CPU/单卡） | base（miniqwen-0.5b） | scale（70B 服务） |
+| --- | --- | --- | --- |
+| 部署方式 | llama.cpp（GGUF） | **vLLM** | vLLM + 多副本 + 负载均衡 |
+| 硬件 | CPU 或 8GB 卡 | 单张 24GB 卡 | 4~8 卡 × 多节点 |
+| `--max-model-len` | 4096 | 32768 | 32768 |
+| `--max-num-seqs` | 8 | 128 | 256 |
+| 预期吞吐（2026 年估算） | 20~60 tok/s | 3000~8000 tok/s | 10000+ tok/s |
+| 预期首字延迟 | 200~800 ms | 30~80 ms | 80~200 ms |
+| 压测目标 | 能跑就行 | 目标并发的 1.5 倍不 OOM | 加自动扩缩容 |
+
+---
+
+## 🗺️ 全流程总配方表
+
+**这是全课 31 节的浓缩版。** 训练时把这一页开着。
+
+### 数据（T1）
+
+| 参数 | nano | base | 出处 |
+| --- | --- | --- | --- |
+| 原始语料 | 2~3 GB | 200 GB | [T1.1](../01-data/01-collect.mdx) |
+| 清洗保留率 | ~40% | **25%~35%** | [T1.2](../01-data/02-clean.mdx) |
+| 去重方案 | 精确 | 精确 + MinHash（`num_perm=128, b=20, r=6, thr=0.75`） | [T1.3](../01-data/03-dedup.mdx) |
+| 词表 | 32k | **64k** | [T1.4](../01-data/04-tokenizer.mdx) |
+| 最终 token | 1B | 30B | — |
+
+### 模型（T2）
+
+| 参数 | nano | base | 出处 |
+| --- | --- | --- | --- |
+| `n_layer` / `d_model` | 8 / 384 | **24 / 896** | [T2.3](../02-model/03-sizing.mdx) |
+| `n_head` / `n_kv_head` | 6 / 6 | 14 / 2（GQA） | [T2.2](../02-model/02-modern-parts.mdx) |
+| `ffn_hidden` | 1024 | 4864 | [T2.3](../02-model/03-sizing.mdx) |
+| 归一化 / 激活 / 位置 | RMSNorm / SwiGLU / RoPE | 同左 | [T2.2](../02-model/02-modern-parts.mdx) |
+| 参数量 | ~48M | **~415M** | — |
+
+### 预训练（T3~T4）
+
+| 参数 | nano | base | 出处 |
+| --- | --- | --- | --- |
+| 全局批 token | 32,768 | **1,048,576** | [T3.3](../03-pretrain-loop/03-lr-schedule.mdx) |
+| `peak_lr` / `min_lr` | 1.5e-3 / 1.5e-4 | **3e-4 / 3e-5** | [T3.3](../03-pretrain-loop/03-lr-schedule.mdx) |
+| warmup / 调度 | 300 步 / cosine | 2000 步 / cosine | [T3.3](../03-pretrain-loop/03-lr-schedule.mdx) |
+| 优化器 | AdamW (0.9, 0.95), wd 0.1 | 同左 | [T3.4](../03-pretrain-loop/04-optimizer.mdx) |
+| `grad_clip` | 1.0 | 1.0 | [T3.2](../03-pretrain-loop/02-train-loop.mdx) |
+| 精度 / 注意力 | bf16 / SDPA | bf16 / FlashAttention | [T3.5](../03-pretrain-loop/05-memory-speed.mdx) |
+| 并行 | 单卡 | DDP × 8 | [T4.1](../04-scaling/01-ddp-fsdp.mdx) |
+| 存档间隔 | 2000 步 | 2000 步 | [T4.3](../04-scaling/03-checkpoint.mdx) |
+
+### 中期训练（T5）
+
+| 参数 | 值 | 出处 |
+| --- | --- | --- |
+| 继续预训练 lr | 预训练的 1/10（3e-5） | [T5.1](../05-midtrain/01-continued-pretrain.mdx) |
+| 回放配比 | 领域 : 通用 = 1 : 2 | [T5.1](../05-midtrain/01-continued-pretrain.mdx) |
+| 扩窗方案 | YaRN，`rope_theta` 10000 → 1e6 | [T5.2](../05-midtrain/02-long-context.mdx) |
+| 扩窗数据量 | ~1 亿 token（长短 3:1） | [T5.2](../05-midtrain/02-long-context.mdx) |
+
+### 后训练（T6）
+
+| 参数 | 值 | 出处 |
+| --- | --- | --- |
+| SFT 数据 | 8 万条精选，`max_len` 2048 | [T6.1](../06-posttrain/01-sft-data.mdx) |
+| SFT lr / epoch | **1e-5 / 3（选最好的）** | [T6.2](../06-posttrain/02-sft-train.mdx) |
+| LoRA | `r=16, alpha=32, lr=2e-4`，全部线性层 | [T6.3](../06-posttrain/03-lora-qlora.mdx) |
+| 偏好数据 | 2 万对，自采样候选 | [T6.4](../06-posttrain/04-reward-model.mdx) |
+| DPO | **`beta=0.1, lr=5e-7`, 1 epoch** | [T6.5](../06-posttrain/05-dpo.mdx) |
+| GRPO | `G=8, kl_coef=0.04, temperature=1.0, top_p=1.0` | [T6.6](../06-posttrain/06-grpo.mdx) |
+
+### 评测与交付（T7~T8）
+
+| 参数 | 值 | 出处 |
+| --- | --- | --- |
+| 留出集 | 每域 500 万 token，**文档级切分** | [T7.1](../07-eval/01-training-eval.mdx) |
+| 显著性判据 | **> 2 倍种子标准差** | [T7.2](../07-eval/02-ablation.mdx) |
+| 评测题数 | 每任务 ≥ 500 | [T7.2](../07-eval/02-ablation.mdx) |
+| 导出格式 | safetensors + **chat_template** | [T8.1](./01-export.mdx) |
+| 量化 | GPU 用 AWQ 4bit（`group_size=128`）；0.5B 可不量化 | [T8.1](./01-export.mdx) |
+| 服务 | vLLM，`util=0.90`，开前缀缓存 | 本节 |
+
+:::caution 常见坑
+- **现象**：线上效果明显差于离线评测。**原因**：服务端的对话模板、停止条件或默认采样参数与离线不一致。**怎么办**：跑自检项 1、2、8——**通过 API 重跑一遍评测套件**是唯一可靠的确认方式。
+- **现象**：`finish_reason` 总是 `"length"`。**原因**：停止标记没配对。**怎么办**：确认 `generation_config.json` 里的 `eos_token_id` 含 `<|im_end|>` 的 id。
+- **现象**：并发一上来就 OOM。**原因**：`gpu_memory_utilization` 设太高，或 `max_model_len` 设得过大导致最坏情况 KV 爆掉。**怎么办**：用 `plan_serving` 算清楚；`util` 降到 0.85；`max_model_len` 按实际需求设而不是设成模型上限。
+- **现象**：吞吐很高但用户抱怨慢。**原因**：测的是极限吞吐（大批量），而用户感知的是首字延迟。**怎么办**：**在目标并发下测 p95 首字延迟**，而不是测极限吞吐。
+- **现象**：几个月后想复现这次训练，发现记不清当时改过什么。**原因**：没写 `RECIPE.md`。**怎么办**：把总配方表、[T4.4](../04-scaling/04-monitoring.mdx) 的事故记录、[T7.2](../07-eval/02-ablation.mdx) 的评测报告合成一份文档，和权重存在一起。
+:::
+
+<DeepDive title="首字延迟与吞吐的权衡曲线，以及 RECIPE.md 该写什么">
+
+**为什么延迟和吞吐对立。** 推理分两个阶段（上篇 [6.1 节](/docs/inference/train-vs-infer)）：
+
+- **<Term id="prefill">Prefill</Term>**：把整段提示词一次并行算完，**算力密集**，决定首字延迟。
+- **<Term id="decode">Decode</Term>**：逐个 token 生成，**显存带宽密集**，决定出字速度。
+
+Decode 阶段每生成一个 token 都要把整个模型的权重从显存读一遍。如果 batch 里只有 1 个请求，这次读取只服务了 1 个 token——极度浪费带宽。batch 越大，一次权重读取能服务的 token 越多，**吞吐几乎线性提升**。
+
+代价是：批里的请求要互相等待（<Term id="continuous-batching">连续批处理</Term>缓解了这一点但没消除），且 prefill 与 decode 会互相抢占。所以 batch 增大时 p95 延迟上升。
+
+典型的权衡曲线（0.5B 模型，2026 年单张 24GB 卡的量级估算）：
+
+| 并发 | 总吞吐 | p95 首字延迟 | 每请求出字速度 |
+| --- | --- | --- | --- |
+| 1 | 120 tok/s | 15 ms | 120 tok/s |
+| 8 | 850 tok/s | 25 ms | 105 tok/s |
+| 32 | 2800 tok/s | 60 ms | 88 tok/s |
+| 128 | 6500 tok/s | 220 ms | 51 tok/s |
+| 256 | 8000 tok/s | 550 ms | 31 tok/s |
+
+**选点原则**：定一个可接受的延迟上限（比如 p95 首字 < 200 ms、出字 > 30 tok/s），在满足它的前提下取最大并发。
+
+**前缀缓存的收益。** 如果所有请求共用同一段长系统提示（比如 500 token 的角色设定），<Term id="prompt-caching">前缀缓存</Term>能把这部分的 prefill 完全省掉。收益取决于「共享前缀长度 / 总输入长度」：
+
+| 共享前缀占比 | prefill 节省 |
+| --- | --- |
+| 20% | ~20% |
+| 50% | ~50% |
+| 80% | ~80% |
+
+对有长系统提示的应用，这几乎是免费的大幅提速。**注意它要求从第 1 个 token 起逐字相同**——所以别把时间戳、用户 ID 之类的东西放在系统提示开头。
+
+**`RECIPE.md` 该写什么。** 一份让别人（和三个月后的你）能复现的配方：
+
+1. **环境**：`requirements.lock`、CUDA 版本、硬件型号。
+2. **数据**：来源清单、各步的保留率、最终 token 数与配比、去污染说明。
+3. **配置**：每个阶段的完整 YAML（预训练、CPT、扩窗、SFT、DPO）。
+4. **训练日志摘要**：最终 loss、MFU、总卡时、成本。
+5. **事故记录**：[T4.4](../04-scaling/04-monitoring.mdx) 说的 `TRAINING_LOG.md`——**中途做了什么人工干预必须写清楚**，这是复现最常见的缺失项。
+6. **评测**：[T7.2](../07-eval/02-ablation.mdx) 的完整报告，含协议、误差棒、失败案例。
+7. **已知局限**：诚实地写。
+
+第 5 条特别重要：如果你在第 12000 步因为 loss spike 回滚过一次、跳过了某段数据、把学习率降了 20%——**这些不写下来，别人照着配置文件跑出来的结果一定和你不同**。
+
+**关于本课的收尾。** 走到这里，你完成的是一条真实的流水线：从 200GB 网页文本，到一个能对话、能部署、有评测报告的模型。规模不大，但**每一道工序都是真的**——同样的流程放大到 7B、70B，变的只是数字和并行策略，方法论完全一致。
+
+如果你只跑了 nano 档，也已经踩过了 90% 的坑。剩下的 10% 要靠真金白银去买，而那时你会发现自己知道该问什么问题——这正是这门课的目标。
+
+</DeepDive>
+
+:::tip 本节要点
+- 服务显存分配：`gpu_memory_utilization` 取 **0.85~0.92**（设 1.0 会因碎片 OOM），`max_model_len` **按实际需求设**而不是设成模型上限。
+- 上线自检 12 项里最容易跳过也最容易出事的是第 8 项：**通过 API 重跑一遍评测套件**，确认服务侧分数与离线一致（差异 < 2%）。
+- 压测要在**目标并发下测 p95 延迟**，而不是测极限吞吐——延迟和吞吐天然对立。
+- 交付物不只是权重：**`RECIPE.md` 必须包含中途的人工干预记录**（回滚、跳数据、改参数），否则别人照着配置跑不出你的结果。
+:::
+
+<Quiz questions={[
+  {
+    q: '线上模型的表现明显差于离线评测结果。最该先查什么？',
+    options: [
+      '重新训练模型',
+      '服务端与离线的一致性：对话模板渲染是否逐字节相同、停止条件是否含 `<|im_end|>`、默认采样参数是否一致——最可靠的确认方式是通过 API 重跑评测套件',
+      '增加服务器显存',
+      '检查网络延迟',
+    ],
+    answer: 1,
+    explanation: '离线评测用 model.generate，服务用 vLLM，两者的模板处理、停止条件、默认温度都可能不同——任何一项不一致都会造成可观的效果差异。通过 API 重跑评测套件（自检项 8）能直接量化这个差距。这是最常见也最容易被跳过的上线问题。',
+  },
+  {
+    q: '为什么推理服务的吞吐和延迟是对立的？',
+    options: [
+      '因为 GPU 算力有限',
+      '因为 decode 阶段每生成一个 token 都要读一遍整个模型权重（显存带宽密集）——batch 越大一次读取服务的 token 越多、吞吐越高，但批内请求互相等待、p95 延迟上升',
+      '因为网络带宽限制',
+      '因为 KV 缓存会碎片化',
+    ],
+    answer: 1,
+    explanation: 'decode 是显存带宽瓶颈而非算力瓶颈：batch=1 时一次权重读取只服务 1 个 token，极度浪费带宽；batch 增大后同一次读取摊给更多 token，吞吐几乎线性提升。代价是排队等待和 prefill/decode 互相抢占，延迟随之上升。所以压测要在目标并发下测 p95 延迟，而不是追极限吞吐。',
+  },
+  {
+    q: '你在训练第 12000 步遇到 loss spike，回滚 checkpoint、跳过了 100 个 batch、把学习率降了 20%。这些信息该写在哪？',
+    options: [
+      '不用记录，最终配置文件已经包含了所有信息',
+      '必须写进 `RECIPE.md` 的事故记录——配置文件只记录初始设定，中途的人工干预不写下来，别人照着配置跑出来的结果一定和你不同',
+      '写在代码注释里',
+      '只需要在团队内部口头交代',
+    ],
+    answer: 1,
+    explanation: '配置文件是「计划」，训练过程是「实际发生的事」。回滚、跳数据、改超参这些干预都会改变最终模型，但不会体现在初始配置里。可复现性要求记录实际轨迹——这是复现失败最常见的缺失项，也是 T4.4 建议维护 TRAINING_LOG.md 的原因。',
+  },
+]} />
+
+## 延伸阅读
+
+- [vLLM 文档](https://docs.vllm.ai/)——启动参数与调优的权威来源。
+- [Efficient Memory Management for LLM Serving / PagedAttention (Kwon et al., 2023)](https://arxiv.org/abs/2309.06180)——vLLM 的核心技术。
+- 上篇 [6.4 推理服务](/docs/inference/serving)、[6.2 KV 缓存](/docs/inference/kv-cache)——原理与交互实验。
+- 本章小结与自测：[T8 小结](./99-summary.mdx)。
+- 收尾：[附录 · 速查手册](../appendix/index.md)——全部超参速查、报错急救、工具地图。

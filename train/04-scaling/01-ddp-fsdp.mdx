@@ -1,0 +1,336 @@
+---
+sidebar_position: 1
+title: T4.1 单机多卡：DDP → ZeRO / FSDP
+description: 三种数据并行的显存账与通信账，sharding 策略怎么选，多卡训练的启动与排错。
+---
+
+# T4.1 单机多卡：DDP → ZeRO / FSDP
+
+单卡的性能榨干了（T3.5），下一步是把训练摊到 8 张卡上。
+
+朴素的想法是「8 张卡各训各的、最后平均」，这基本就是 <Term id="ddp">DDP</Term> 的做法，而且它确实是首选。但 DDP 有个硬约束：**每张卡都要装下完整的模型 + 梯度 + 优化器状态**。7B 模型全参训练要 112GB，一张 80GB 的卡都装不下——这时才需要 <Term id="zero">ZeRO</Term> / <Term id="fsdp">FSDP</Term>。
+
+这一节讲清楚：什么时候用哪个，以及各自的代价。
+
+## 🔄 本节流程
+
+```mermaid
+flowchart TD
+    A["1. 算单卡显存需求<br/>T0.3 的四笔账"] --> B{"一张卡装得下吗？"}
+    B -->|装得下| C["用 DDP<br/>最简单最快"]
+    B -->|优化器状态超了| D["ZeRO-1<br/>切优化器状态"]
+    B -->|梯度也超了| E["ZeRO-2<br/>再切梯度"]
+    B -->|权重都装不下| F["ZeRO-3 / FSDP<br/>连权重也切"]
+    C --> G["3. 启动 torchrun"]
+    D --> G
+    E --> G
+    F --> G
+    G --> H["4. 验证：单卡与多卡<br/>前 100 步 loss 应一致"]
+    H --> I["5. 测扩展效率<br/>8 卡应达单卡的 6.5~7.5 倍"]
+```
+
+| 步骤 | 干什么 | 产出物 |
+| --- | --- | --- |
+| 1 | 用 [T0.3](../00-kickoff/03-budget.mdx) 的公式估单卡显存 | 显存缺口 |
+| 2 | 按缺口大小选并行策略 | 策略决定 |
+| 3 | 用 `torchrun` 拉起多进程 | 多卡训练 |
+| 4 | 对齐单卡基线验证正确性 | loss 曲线一致 |
+| 5 | 测量扩展效率 | 加速比 |
+
+## 🧭 方法论
+
+### 四种策略的显存账
+
+设参数量 $N$、卡数 $W$，bf16 + AdamW（每参数：权重 2 + 梯度 2 + 优化器 12 字节）：
+
+| 策略 | 权重 | 梯度 | 优化器 | 每卡合计 | 7B 模型 @ 8 卡 |
+| --- | --- | --- | --- | --- | --- |
+| DDP | `2N` | `2N` | `12N` | `16N` | 112 GB ❌ |
+| ZeRO-1 | `2N` | `2N` | `12N/W` | `4N + 12N/W` | 39 GB ✅ |
+| ZeRO-2 | `2N` | `2N/W` | `12N/W` | `2N + 14N/W` | 26 GB ✅ |
+| ZeRO-3 / FSDP | `2N/W` | `2N/W` | `12N/W` | `16N/W` | 14 GB ✅ |
+
+（以上不含激活值，激活值不受分片影响，见 [T3.5](../03-pretrain-loop/05-memory-speed.mdx)）
+
+### 通信账：省显存要付什么
+
+| 策略 | 每步通信量 | 通信模式 | 相对 DDP 的开销 |
+| --- | --- | --- | --- |
+| DDP | `2N`（一次 all-reduce） | 反向时与计算重叠 | 基准 |
+| ZeRO-1 | `2N` | 同上 + 一次 all-gather 参数更新 | +0%~10% |
+| ZeRO-2 | `2N` | reduce-scatter + all-gather | +0%~10% |
+| ZeRO-3 / FSDP | `3N` | 每层前向和反向都要 all-gather 权重 | **+30%~50%** |
+
+**关键结论：ZeRO-1 和 ZeRO-2 几乎是免费的显存收益，ZeRO-3 要付明显的通信代价。**
+
+判断规则（按顺序试）：
+
+1. **DDP 装得下 → 用 DDP。** 最简单、最快、最少出错。
+2. **只是优化器状态超了 → ZeRO-2。** 显存降到约 1/6，通信几乎不变。这是**性价比最高的一档**。
+3. **权重都装不下 → ZeRO-3 / FSDP。** 接受 30%~50% 的通信开销。
+4. **还不够 → 加 CPU offload**（更慢）或上张量并行（[T4.2](./02-3d-parallel.mdx)）。
+
+### FSDP 还是 DeepSpeed
+
+两者实现的是同一个思想（ZeRO），选哪个主要看生态：
+
+| | FSDP（PyTorch 原生） | DeepSpeed |
+| --- | --- | --- |
+| 安装 | 内置 | 额外依赖，版本敏感 |
+| 配置方式 | Python 代码 | JSON 配置文件 |
+| 与 `torch.compile` | 配合较好 | 有时有坑 |
+| 生态 | HuggingFace `accelerate` 支持 | 同样支持，社区配置多 |
+| 建议 | **新项目首选** | 已有 DeepSpeed 经验或需要它的特有功能时 |
+
+### <Term id="micro-batch">微批</Term>和全局批的关系（多卡版）
+
+```
+全局批 token = micro_batch × grad_accum × 卡数 × block_size
+```
+
+加卡之后有两个选择：
+
+- **保持全局批不变**：把 `grad_accum` 除以卡数增长的倍数。每步更快，学习率不用改。**推荐**。
+- **让全局批跟着变大**：学习率要按平方根规则上调（[T3.3](../03-pretrain-loop/03-lr-schedule.mdx)）；注意别超过临界批。
+
+## 💻 核心代码
+
+### DDP：最简单的多卡
+
+```python
+# train_ddp.py —— DDP 训练脚本（与单卡版的差异都标在注释里）
+import os, torch, torch.distributed as dist
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+def setup_ddp():
+    """torchrun 会自动设好这些环境变量"""
+    dist.init_process_group(backend="nccl")
+    rank       = int(os.environ["RANK"])          # 全局第几个进程
+    local_rank = int(os.environ["LOCAL_RANK"])    # 本机第几张卡
+    world      = int(os.environ["WORLD_SIZE"])
+    torch.cuda.set_device(local_rank)             # ★ 必须先设，否则所有进程挤在 0 号卡
+    return rank, local_rank, world
+
+def main():
+    rank, local_rank, world = setup_ddp()
+    is_master = (rank == 0)                       # 只让 0 号进程打日志和存档
+
+    model = GPT(cfg).cuda()
+    model = DDP(model, device_ids=[local_rank])
+
+    # ★ 每张卡的数据种子必须不同，否则 8 张卡在训同样的数据
+    loader = MixtureLoader(..., seed=cfg["seed"] + rank)
+
+    # ★ 全局批不变：卡数增加时相应减少 grad_accum
+    accum = cfg["train"]["grad_accum"] // world
+    assert accum >= 1, "卡太多了，减小 grad_accum 或增大 micro_batch"
+
+    for step in range(1, max_steps + 1):
+        for micro in range(accum):
+            x, y = loader.get_batch(micro_bs, "cuda")
+            # ★ 只在最后一个微批同步梯度，前面的用 no_sync 省掉 accum-1 次通信
+            ctx = model.no_sync() if micro < accum - 1 else nullcontext()
+            with ctx, torch.autocast("cuda", dtype=torch.bfloat16):
+                _, loss = model(x, targets=y)
+                loss = loss / accum
+            loss.backward()
+
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        optimizer.step(); optimizer.zero_grad(set_to_none=True)
+
+        if is_master and step % log_interval == 0:      # ★ 只有 rank 0 打日志
+            print(...)
+
+    dist.destroy_process_group()
+```
+
+启动方式：
+
+```bash
+# 单机 8 卡
+torchrun --standalone --nproc_per_node=8 train_ddp.py
+
+# 多机（每台机器上都执行，node_rank 各不相同）
+torchrun --nnodes=4 --node_rank=0 --nproc_per_node=8 \
+         --master_addr=10.0.0.1 --master_port=29500 train_ddp.py
+```
+
+### FSDP：显存不够时
+
+```python
+# train_fsdp.py —— FSDP 配置
+import functools, torch
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp import ShardingStrategy, MixedPrecision, CPUOffload
+from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+from src.model import Block
+
+def wrap_fsdp(model, strategy="SHARD_GRAD_OP", offload=False):
+    """strategy 对应 ZeRO 的三个阶段：
+       SHARD_GRAD_OP = ZeRO-2（切梯度+优化器）—— 性价比最高
+       FULL_SHARD    = ZeRO-3（连权重也切）—— 通信 +30%~50%
+       NO_SHARD      = 等价 DDP
+    """
+    # ★ 按 Transformer Block 分片：粒度太细通信次数多，太粗省不下显存
+    auto_wrap = functools.partial(
+        transformer_auto_wrap_policy, transformer_layer_cls={Block},
+    )
+    mp = MixedPrecision(
+        param_dtype=torch.bfloat16,        # 参数以 bf16 参与计算
+        reduce_dtype=torch.float32,        # ★ 梯度归约用 fp32，避免多卡累加丢精度
+        buffer_dtype=torch.bfloat16,
+    )
+    return FSDP(
+        model,
+        sharding_strategy=getattr(ShardingStrategy, strategy),
+        auto_wrap_policy=auto_wrap,
+        mixed_precision=mp,
+        device_id=torch.cuda.current_device(),
+        limit_all_gathers=True,            # 限制预取深度，防止显存尖峰
+        use_orig_params=True,              # 让 T3.4 的参数分组仍然有效
+        cpu_offload=CPUOffload(offload_params=True) if offload else None,
+    )
+```
+
+### 验证正确性：最容易被跳过、也最该做的一步
+
+```python
+# scripts/verify_multigpu.py —— 多卡与单卡对齐验证
+def verify(single_losses, multi_losses, tol=0.02):
+    """同样的全局批和种子，多卡前 100 步的 loss 应该和单卡非常接近。
+       浮点求和顺序不同会有微小差异，但不该超过 2%。"""
+    for i, (s, m) in enumerate(zip(single_losses, multi_losses)):
+        rel = abs(s - m) / s
+        assert rel < tol, f"第 {i} 步偏差 {rel:.2%}：单卡 {s:.4f} vs 多卡 {m:.4f}"
+    print(f"✅ 前 {len(single_losses)} 步对齐（最大偏差 "
+          f"{max(abs(s-m)/s for s, m in zip(single_losses, multi_losses)):.3%}）")
+
+def scaling_efficiency(tps_1gpu, tps_ngpu, n):
+    """扩展效率：8 卡应达到单卡的 6.5~7.5 倍。低于 6 倍说明通信或数据加载有瓶颈。"""
+    eff = tps_ngpu / (tps_1gpu * n)
+    print(f"{n} 卡加速比 {tps_ngpu/tps_1gpu:.2f}× | 扩展效率 {eff:.1%}")
+    if eff < 0.8:
+        print("⚠️ 扩展效率偏低，排查顺序：数据加载 → NCCL 拓扑 → grad_accum 是否太小")
+    return eff
+```
+
+<ParallelismViz />
+
+用这个实验对照本节的显存表：切换到数据并行模式，看每张卡上都有一份完整模型（这就是 DDP）；再看分片模式下参数如何被切开——那正是 ZeRO-3 做的事，代价是每次用到某层都要临时把它拼回来。
+
+## 🎛️ 参数配置
+
+| 参数 | 干什么 | 典型取值 | 调大 / 调小会怎样 | 什么时候需要动它 |
+| --- | --- | --- | --- | --- |
+| `sharding_strategy` | 分片级别 | 显存够用 `NO_SHARD`；不够 `SHARD_GRAD_OP` | 越高越省显存、通信越多 | 按显存缺口选 |
+| `auto_wrap_policy` | 分片粒度 | 按 `Block` 包 | 太细 → 通信次数多；太粗 → 省不下显存 | 几乎总是按 Block |
+| `reduce_dtype` | 梯度归约精度 | **`float32`** | 用 bf16 归约在多卡累加时会丢精度 | 建议保持 fp32 |
+| `limit_all_gathers` | 限制预取 | `True` | 关掉可能更快但显存有尖峰 | 显存紧时开 |
+| `use_orig_params` | 保留原参数结构 | `True` | 关掉会让 [T3.4](../03-pretrain-loop/04-optimizer.mdx) 的参数分组失效 | 建议总开 |
+| `cpu_offload` | 优化器状态放 CPU | `False` | 开启再省显存但**慢 2~5 倍** | 最后手段 |
+| `no_sync` | 累积期跳过梯度同步 | 用 | 不用则每个微批都通信一次 | **`grad_accum > 1` 时必用** |
+| `bucket_cap_mb`（DDP） | 梯度分桶大小 | 25 MB | 太小通信次数多；太大重叠效果差 | 一般不动 |
+| 数据种子 | 每卡的采样种子 | `seed + rank` | 相同种子 → 所有卡训一样的数据，白费卡 | **必须每卡不同** |
+
+**三档配方**：
+
+| | nano | base（miniqwen-0.5b） | scale（7B 参考） |
+| --- | --- | --- | --- |
+| 卡数 | 1 | 8（单机） | 64（8 机） |
+| 策略 | 无 | **DDP**（0.5B 装得下） | FSDP `SHARD_GRAD_OP`（ZeRO-2） |
+| `micro_batch_size` | 16 | 8 | 4 |
+| `grad_accum` | 4 | 8 → 每卡 1 | 16 → 每卡 2 |
+| 全局批 token | 32,768 | 1,048,576 | 4,194,304 |
+| 预期扩展效率 | — | 85%~95% | 75%~90% |
+| 通信后端 | — | NCCL（NVLink） | NCCL（InfiniBand） |
+
+:::caution 常见坑
+- **现象**：8 卡训练比单卡还慢，或者显存全挤在 0 号卡。**原因**：忘了 `torch.cuda.set_device(local_rank)`。**怎么办**：这必须在**任何 CUDA 操作之前**执行，是 DDP 脚本的第一行。
+- **现象**：多卡训练的 loss 曲线和单卡差很多。**原因**：多半是每张卡用了相同的数据种子，8 张卡在训同一批数据——等效于批大小没变但梯度重复了 8 次。**怎么办**：`seed = base_seed + rank`；用 `verify_multigpu.py` 对齐前 100 步。
+- **现象**：`grad_accum > 1` 时多卡效率很低。**原因**：每个微批都做了一次全局梯度同步，通信次数是必要值的 `accum` 倍。**怎么办**：用 `model.no_sync()` 包住前 `accum-1` 个微批——**这是 DDP + 梯度累积的标准写法**，能带来可观的提速。
+- **现象**：训练启动后卡死，没有任何输出。**原因**：<Term id="nccl">NCCL</Term> 初始化失败，通常是网络接口选错或 P2P 不通。**怎么办**：`export NCCL_DEBUG=INFO` 看它卡在哪；单机试 `NCCL_P2P_DISABLE=1`；多机要用 `NCCL_SOCKET_IFNAME` 指定正确的网卡。
+- **现象**：某张卡 OOM，其它卡没事。**原因**：rank 0 额外承担了日志、评测、checkpoint 保存的显存开销。**怎么办**：评测和保存时先 `torch.cuda.empty_cache()`；或者把评测放在单独的时间点做。
+- **现象**：FSDP 下 checkpoint 保存出来的权重形状不对。**原因**：FSDP 的参数是分片的，直接 `state_dict()` 拿到的是分片。**怎么办**：见 [T4.3](./03-checkpoint.mdx)，要用 `FullStateDictConfig` 或分布式 checkpoint API。
+- **现象**：开了 `cpu_offload` 之后慢了 5 倍。**原因**：每步都要在 CPU 和 GPU 之间搬运优化器状态，走的是 PCIe。**怎么办**：这是预期行为。offload 是「跑得动」和「跑不动」之间的选择，不是性能优化——能不用就不用。
+:::
+
+<DeepDive title="ZeRO 三阶段的通信量分析，以及扩展效率为什么达不到 100%">
+
+**DDP 的通信量。** 每步反向结束后做一次 all-reduce，通信量是 $2N$ 字节（bf16 梯度）。现代实现（ring all-reduce）的实际传输量是 $2 \times \frac{W-1}{W} \times 2N \approx 4N$ 字节/卡，但可以**与反向计算重叠**——梯度算出一层就发一层，所以理想情况下通信开销接近于零。
+
+**ZeRO-2 为什么几乎免费。** 它把 all-reduce 拆成 reduce-scatter（每卡得到自己负责那片的完整梯度）+ 参数更新 + all-gather（把更新后的参数广播回去）。总通信量还是约 $2N + 2N = 4N$，和 DDP 一样。**换句话说：ZeRO-2 用相同的通信量换来了 6 倍的显存节省**——这是分布式训练里少见的免费午餐。
+
+**ZeRO-3 为什么贵。** 参数也被切了，所以：
+
+- 前向时每层都要 all-gather 参数（$2N$）；
+- 反向时**再** all-gather 一次（$2N$）；
+- 梯度 reduce-scatter（$2N$）。
+
+总量约 $6N$ 相对 DDP 的 $4N$，多了 50%。更麻烦的是**这些 all-gather 在计算的关键路径上**（不算出参数就没法前向），重叠空间比 DDP 的梯度归约小。实测开销通常是 30%~50%。
+
+**扩展效率为什么达不到 100%。** 8 卡很少能到 8 倍，典型是 6.5~7.5 倍。损失来自：
+
+1. **通信不能完全重叠**（尤其是最后一层的梯度，没有后续计算可以重叠）；
+2. **同步等待**——最慢的那张卡决定整步的时间，而卡之间总有微小差异（散热、功耗墙、其它进程）；
+3. **数据加载**——如果 8 个进程共抢一块盘的 I/O，很容易成为瓶颈；
+4. **rank 0 的额外工作**（日志、评测、存档）。
+
+**排查顺序**：先看是不是数据加载（把 loader 换成假数据跑一遍，如果效率立刻上去就是 I/O 问题）；再看 `grad_accum` 是否太小（累积多几步能摊薄通信）；最后才怀疑 NCCL 拓扑。
+
+**关于 `reduce_dtype=float32`。** 梯度归约时如果用 bf16，8 张卡的梯度相加会累积舍入误差（bf16 只有 7 位尾数）。用 fp32 归约通信量翻倍，但在单机 NVLink 上这点带宽通常不是瓶颈，而数值稳定性的收益是实在的。**多机窄带宽环境下可以考虑改回 bf16**，但要监控 loss 曲线是否变毛躁。
+
+**一个容易忽略的显存项：通信缓冲区。** NCCL 和 FSDP 都需要额外的缓冲区，通常是几百 MB 到几 GB。这就是 [T0.3](../00-kickoff/03-budget.mdx) 里那 10%~15% 余量的用途之一。如果你算得刚刚好然后 OOM 了，八成是忘了它。
+
+**关于 `use_orig_params=True`。** FSDP 默认会把参数扁平化（flatten）成一个大张量以提高通信效率，副作用是 `named_parameters()` 拿不到原来的结构，[T3.4](../03-pretrain-loop/04-optimizer.mdx) 里按 `p.dim() >= 2` 分组的逻辑就失效了（所有参数都变成 1 维）。`use_orig_params=True` 保留原始参数视图，让分组仍然有效。**这是一个真实存在、且症状极隐蔽的坑**——不开它，你的归一化层会悄悄被加上 weight decay。
+
+</DeepDive>
+
+:::tip 本节要点
+- 选型顺序：**DDP（装得下就用）→ ZeRO-2（性价比最高，通信不变而显存降 6 倍）→ ZeRO-3/FSDP（付 30%~50% 通信）→ offload（慢 2~5 倍，最后手段）**。
+- 多卡必做三件事：`set_device(local_rank)` 放在最前、**每卡数据种子不同**、`grad_accum > 1` 时用 `no_sync` 跳过中间同步。
+- FSDP 要开 `use_orig_params=True`，否则 [T3.4](../03-pretrain-loop/04-optimizer.mdx) 的参数分组失效，归一化层会被悄悄加上 weight decay。
+- 上多卡后**必须验证前 100 步 loss 与单卡对齐**（偏差 < 2%），并测扩展效率（8 卡应达 6.5~7.5 倍）。
+:::
+
+<Quiz questions={[
+  {
+    q: '7B 模型 bf16 + AdamW 全参训练，8 张 40GB 卡。最合适的策略是？',
+    options: [
+      'DDP——每卡需要 16N = 112GB，装不下',
+      'ZeRO-2（SHARD_GRAD_OP）——每卡约 2N + 14N/8 = 26GB，通信量与 DDP 相同，是性价比最高的选择',
+      'ZeRO-3 + CPU offload——最省显存',
+      '必须上张量并行',
+    ],
+    answer: 1,
+    explanation: 'DDP 确实装不下（112GB）。ZeRO-2 把梯度和优化器状态都切成 8 份，每卡约 26GB，留出足够空间给激活值，而且通信量与 DDP 相同（reduce-scatter + all-gather 合起来还是 4N）——这是免费的显存收益。ZeRO-3 能降到 14GB 但要付 30%~50% 通信开销，在这里没必要；offload 更是慢 2~5 倍。',
+  },
+  {
+    q: '8 卡 DDP 训练时，`grad_accum=4`。不使用 `model.no_sync()` 会怎样？',
+    options: [
+      '结果错误，梯度会被重复平均',
+      '结果正确但效率低——每个微批都触发一次全局梯度同步，通信次数是必要值的 4 倍',
+      '会导致 OOM',
+      '没有区别，DDP 会自动优化',
+      ],
+    answer: 1,
+    explanation: 'DDP 默认在每次 backward 时同步梯度。梯度累积时只有最后一个微批需要同步（前面的只是本地累积），所以不用 no_sync 会白白多做 3 次 all-reduce。结果仍然正确（多次平均的梯度累积起来还是对的），只是浪费带宽。这是 DDP + 梯度累积的标准优化写法。',
+  },
+  {
+    q: 'FSDP 训练时忘了设 `use_orig_params=True`，最隐蔽的后果是？',
+    options: [
+      '训练直接报错',
+      '显存占用增加',
+      'FSDP 把参数扁平化后所有参数都变成 1 维，导致「维度 ≥ 2 才加 weight decay」的分组逻辑失效——归一化层被悄悄加上衰减',
+      '无法保存 checkpoint',
+    ],
+    answer: 2,
+    explanation: 'FSDP 默认会 flatten 参数以提高通信效率，副作用是 named_parameters() 看到的都是扁平化后的一维张量。T3.4 里按 p.dim() >= 2 判断的分组规则于是把所有参数都归到「不衰减」组（或全部归到衰减组，取决于实现），归一化层的 weight 被加上衰减，表现为训练中后期 loss 缓慢上升——症状极隐蔽。',
+  },
+]} />
+
+## 延伸阅读
+
+- [ZeRO: Memory Optimizations Toward Training Trillion Parameter Models (Rajbhandari et al., 2019)](https://arxiv.org/abs/1910.02054)——三个阶段的原始论文与通信量分析。
+- [PyTorch FSDP 文档](https://pytorch.org/docs/stable/fsdp.html)——配置项的官方说明。
+- 上篇 [4.5 并行策略](/docs/pretraining/parallelism)——数据/张量/流水线并行的原理背景。
+- 下一节 [T4.2 3D 并行怎么配](./02-3d-parallel.mdx)：数据并行不够时，还要切模型本身。
